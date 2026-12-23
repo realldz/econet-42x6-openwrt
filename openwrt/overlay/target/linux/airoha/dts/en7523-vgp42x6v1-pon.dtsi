@@ -64,15 +64,18 @@
 		reg = <2>;
 
 		/*
-		 * "2500base-x" selects the en7523_pcs_pon_serdes_2500basex_init()
-		 * branch added by patch 930-47 (patch 930-51 covers the
-		 * 1000Base-X rate fallback). The value was "internal" before the
-		 * PCS was enabled because airoha_setup_phylink() only takes the
-		 * no-PCS branch without pcs-handle. Modelled on
-		 * an7583.dtsi: gdm2 { pcs-handle = <&pon_pcs>; }.
+		 * GPON/xPON mode uses "internal" with NO pcs-handle:
+		 * pcs-en7523 (pon_pcs) is strictly for Active Ethernet
+		 * (SGMII 1G / 2500Base-X 2.5G copper/SFP+ like RTL8221B).
+		 * Attaching pon_pcs runs en7523_pcs_pon_serdes_2500basex_init(),
+		 * which pulses RST_CTRL2 bit 0 (XPON_PHY_RST) and sets
+		 * SCU_SSR3[14:13]=0x2 (PON_SGMII), disconnecting the SerDes
+		 * from the GPON MAC.
+		 *
+		 * In GPON mode, phy-airoha-xpon owns the PON SerDes (0x1faf0000)
+		 * and airoha_eth runs GDM2 via AIROHA_PRIV_F_XPON_MANAGED.
 		 */
-		phy-mode = "2500base-x";
-		pcs-handle = <&pon_pcs>;
+		phy-mode = "internal";
 
 		/*
 		 * Behavioural, not just a flag: airoha_eth.c reads this property
@@ -296,7 +299,9 @@
 
 		#pcs-cells = <0>;
 
-		status = "okay";
+		/* Disabled in GPON mode: pon_pcs is Active Ethernet SGMII/2500Base-X
+		 * only and would clobber SCU SSR3/WAN_CONF and the PON PMA. */
+		status = "disabled";
 	};
 };
 
