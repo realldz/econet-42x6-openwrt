@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: GPON bring-up guard regression (offline)
+        run: python3 tools/test_gpon_evidence.py
+
       - name: Shell syntax
         run: |
           set -e
