@@ -10,7 +10,7 @@ diff -ruN a/drivers/net/ethernet/airoha/Kconfig b/drivers/net/ethernet/airoha/Kc
 +	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
 +	depends on NET_AIROHA
 +	depends on OF
-+	depends on SFP
++	depends on SFP || SFP=n
 +	depends on OPTICAL_FRONTEND || OPTICAL_FRONTEND=n
 +	depends on MFD_SYSCON
 +	select PHY_AIROHA_XPON
