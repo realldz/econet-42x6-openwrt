@@ -64,6 +64,7 @@
 # ---------------------------------------------------------------------------
 
 WIPE_LOG=/root/sysupgrade-wipe.log
+REQUIRE_IMAGE_METADATA=1
 
 # Delete what the OLD system created on top of the read-only rootfs, working
 # directly inside the overlay upperdir instead of going through the merged view.
@@ -134,15 +135,36 @@ platform_pre_upgrade() {
 }
 
 platform_check_image() {
+	local img="$1"
 	local board=$(board_name)
+	local magic part_size img_size
 
 	case "$board" in
 	econet,vgp-42x6v1)
-		return 0
+		;;
+	*)
+		return 1
 		;;
 	esac
 
-	return 1
+	[ -f "$img" ] || return 1
+
+	# tclinux_slave uses compatible = "denx,fit" (big-endian FDT magic 0xd00dfeed).
+	magic="$(get_magic_long "$img")"
+	if [ "$magic" != "d00dfeed" ]; then
+		echo "Invalid image magic '$magic' (expected FIT d00dfeed)"
+		return 1
+	fi
+
+	# Ensure image fits inside tclinux_slave (avoid truncating or overflowing MTD).
+	img_size="$(wc -c < "$img")"
+	part_size="$(mtd_get_part_size "tclinux_slave" 2>/dev/null)"
+	if [ -n "$part_size" ] && [ "$part_size" -gt 0 ] && [ "$img_size" -gt "$part_size" ]; then
+		echo "Image size ($img_size bytes) exceeds tclinux_slave ($part_size bytes)"
+		return 1
+	fi
+
+	return 0
 }
 
 platform_do_upgrade() {
