@@ -1,0 +1,39 @@
+From: Cristian Papa <pcristian292@gmail.com>
+Subject: [PATCH] net: airoha: xpon: ploam: forget duplicates when entering O6
+
+The OLT sends every downstream PLOAM three times and the filter passes the
+first of each run of three, before the handler looks at the state. A Popup copy
+that arrives while the FSM is still in O5 is ignored but still counted, so the
+copies that arrive in O6 are dropped as duplicates. TO2 then expires and the ONU
+goes through a full activation, although the OLT had sent it back to O5.
+
+Start with an empty filter in O6.
+
+License: GPL-2.0-only (matches drivers/net/ethernet/airoha/airoha_ploam.c).
+Provenance: community commit cb9d93420 in airoha_all, rebased cleanly onto
+pinned airoha_en7523_all commit 3c44110a (line 736 of airoha_ploam.c).
+
+Validation:
+- Offline: tools/check_patches.py PASS, patch -p1 --fuzz=0 --dry-run PASS.
+- Digital Twin (QEMU-SIM ONLY, NOT silicon validation on vGP-42X6V1):
+    BEFORE: O6-popup -> O1 -> O2 (post-Popup PPPoE ping FAIL)
+    AFTER:  O6-popup -> O5 (post-Popup PPPoE ping PASS, 950-02 guard intact)
+- Scope: independent post-O2 bugfix; does NOT address O2 bring-up on vGP.
+
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -736,8 +736,13 @@
+ 	/* LOS while operational: transition to O6 (popup state).
+ 	 * The TO2 timer in the hardware layer will reset to O1 if no
+ 	 * Popup / Swift_Popup is received within 100 ms. */
+-	if (pp->state == GPON_O5_OPERATION)
++	if (pp->state == GPON_O5_OPERATION) {
++		/* A Popup copy that came while still in O5 was ignored but
++		 * counted: it must not make the next ones look like repeats.
++		 */
++		pp->dedup_prev_valid = false;
+ 		ploam_set_state(pp, GPON_O6_POPUP);
++	}
+ }
+ 
+ enum gpon_state ploam_get_state(const struct ploam_priv *pp)
