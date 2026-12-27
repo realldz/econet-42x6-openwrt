@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:29:47 +0700
+Subject: [PATCH] net: optical: airoha: en7571: report the safety latches
+
+The chip switches the laser off by itself on a transmitter fault or on
+light outside a burst. The driver only looked at the rogue latch when it
+rearmed, so nobody could tell why the light was gone. Read both latches
+once a second while the laser is enabled, and show them as alarms, in the
+log and in debugfs. A rogue strike is forgotten after an hour without a
+new one; three within an hour still lock the transmitter.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ .../net/optical/airoha/airoha_lddla_core.c    |  1 +
+ drivers/net/optical/airoha/en7571.h           |  3 ++
+ drivers/net/optical/airoha/en7571_main.c      | 45 +++++++++++++++++++
+ include/linux/optical_frontend.h              |  2 +
+ 4 files changed, 51 insertions(+)
+
+diff --git a/drivers/net/optical/airoha/airoha_lddla_core.c b/drivers/net/optical/airoha/airoha_lddla_core.c
+index dcd585c..0681a84 100644
+--- a/drivers/net/optical/airoha/airoha_lddla_core.c
++++ b/drivers/net/optical/airoha/airoha_lddla_core.c
+@@ -878,6 +878,7 @@ int lddla_frontend_register(struct airoha_lddla *lddla)
+ 	if (ops->rx_power_refresh)
+ 		desc->capabilities |= OPTICAL_FRONTEND_CAP_RX_POWER;
+ 	desc->capabilities |= OPTICAL_FRONTEND_CAP_ALARMS |
++			      OPTICAL_FRONTEND_CAP_TX_FAULT |
+ 			      OPTICAL_FRONTEND_CAP_BURST_TX;
+ 	if (ops->tx_rearm)
+ 		desc->capabilities |= OPTICAL_FRONTEND_CAP_TX_REARM;
+diff --git a/drivers/net/optical/airoha/en7571.h b/drivers/net/optical/airoha/en7571.h
+index 3314047..f9f5743 100644
+--- a/drivers/net/optical/airoha/en7571.h
++++ b/drivers/net/optical/airoha/en7571.h
+@@ -30,6 +30,7 @@
+ #define EN7571_DEFAULT_FW		"airoha/en7571_bob.bin"
+ 
+ #define EN7571_ROGUE_STRIKES		3	/* rogue latches before TX is locked */
++#define EN7571_ROGUE_FORGET_SECS	3600	/* without a strike before starting over */
+ #define EN7571_RECOVER_SECS		5	/* between attempts after an I2C failure */
+ 
+ /*
+@@ -99,6 +100,8 @@ struct en7571_priv {
+ 	u32 t_apd;		/* APD update interval (s) */
+ 
+ 	unsigned long recover_at;	/* next attempt after an I2C failure */
++	unsigned long rogue_last;	/* last rogue strike */
++	u32 tx_faults, rogues;		/* times the chip set these latches */
+ 
+ 	/* Free-running 1 Hz tick counter. */
+ 	u32 cnt;
+diff --git a/drivers/net/optical/airoha/en7571_main.c b/drivers/net/optical/airoha/en7571_main.c
+index a5abfb0..ab75068 100644
+--- a/drivers/net/optical/airoha/en7571_main.c
++++ b/drivers/net/optical/airoha/en7571_main.c
+@@ -235,6 +235,46 @@ invalid_bob:
+ /* 1 Hz periodic state machine					      */
+ /* ------------------------------------------------------------------ */
+ 
++/*
++ * The safe circuit of the chip switches the laser off by itself and keeps a
++ * latch until the next rearm. Report the latches while the laser should be on;
++ * the OLT notices the silence and starts a new activation, which rearms.
++ */
++static void en7571_check_latches(struct en7571_priv *priv)
++{
++	struct airoha_lddla *lddla = &priv->lddla;
++	u32 safe, rogue, now = 0, new;
++
++	if (lddla->rogue_clear_count && !lddla->tx_fault_latched &&
++	    time_after(jiffies, priv->rogue_last + EN7571_ROGUE_FORGET_SECS * HZ))
++		lddla->rogue_clear_count = 0;
++
++	if (lddla->tx_enabled) {
++		if (lddla_rd32(lddla, EN7571_SAFE_PROTECT, &safe) ||
++		    lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue))
++			return;
++		if (safe & EN7571_TX_FAULT_STATUS_MASK)
++			now |= OPTICAL_FRONTEND_ALARM_TX_FAULT;
++		if (rogue & EN7571_ROGUE_ONU_STATUS_MASK)
++			now |= OPTICAL_FRONTEND_ALARM_TX_ROGUE;
++	}
++
++	new = now & ~lddla->alarm;
++	lddla->alarm &= ~(OPTICAL_FRONTEND_ALARM_TX_FAULT |
++			  OPTICAL_FRONTEND_ALARM_TX_ROGUE);
++	lddla->alarm |= now;
++	if (!new)
++		return;
++
++	priv->tx_faults += !!(new & OPTICAL_FRONTEND_ALARM_TX_FAULT);
++	priv->rogues += !!(new & OPTICAL_FRONTEND_ALARM_TX_ROGUE);
++	dev_warn_ratelimited(lddla->dev,
++			     "EN7571 safety latch set:%s%s (0x100=%08x 0x168=%08x)\n",
++			     new & OPTICAL_FRONTEND_ALARM_TX_FAULT ? " TxFault" : "",
++			     new & OPTICAL_FRONTEND_ALARM_TX_ROGUE ? " rogue" : "",
++			     safe, rogue);
++}
++
+ /**
+  * en7571_tick() - 1 Hz control and DDMI-refresh state machine.
+  * @priv: device
+@@ -248,6 +288,8 @@ void en7571_tick(struct en7571_priv *priv)
+ 	u32 c = priv->cnt;
+ 	bool fast = priv->fast_ddmi;
+ 
++	en7571_check_latches(priv);
++
+ 	if (priv->internal_ddmi == EN7571_DDMI_ON) {
+ 		/*
+ 		 * APD voltage tracking (GPON only) every T_APD seconds.  The
+@@ -296,6 +338,7 @@ static bool en7571_rogue_strike(struct en7571_priv *priv)
+ {
+ 	struct airoha_lddla *lddla = &priv->lddla;
+ 
++	priv->rogue_last = jiffies;
+ 	if (++lddla->rogue_clear_count < EN7571_ROGUE_STRIKES)
+ 		return false;
+ 
+@@ -594,6 +637,8 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
+ 		   p1_cs2, p1_cs3);
+ 	seq_printf(s, "raw burst:   tgen=0x%08x dummy=0x%08x safe=0x%08x\n",
+ 		   tgen, dummy, safe);
++	seq_printf(s, "latches:     tx_fault=%u rogue=%u strikes=%u\n",
++		   priv->tx_faults, priv->rogues, lddla->rogue_clear_count);
+ }
+ 
+ static const struct airoha_lddla_ops en7571_ops = {
+diff --git a/include/linux/optical_frontend.h b/include/linux/optical_frontend.h
+index 7c34767..c169abc 100644
+--- a/include/linux/optical_frontend.h
++++ b/include/linux/optical_frontend.h
+@@ -50,6 +50,8 @@ struct optical_frontend;
+ #define OPTICAL_FRONTEND_ALARM_HIGH_VOLTAGE	BIT(7)
+ #define OPTICAL_FRONTEND_ALARM_LOW_TEMP	BIT(8)
+ #define OPTICAL_FRONTEND_ALARM_HIGH_TEMP	BIT(9)
++#define OPTICAL_FRONTEND_ALARM_TX_FAULT	BIT(10)
++#define OPTICAL_FRONTEND_ALARM_TX_ROGUE	BIT(11)
+ 
+ enum optical_frontend_protocol {
+ 	OPTICAL_FRONTEND_PROTO_UNSPEC,
