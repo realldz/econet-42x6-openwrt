@@ -15,7 +15,25 @@ import sys
 import tempfile
 
 FILES = pathlib.Path(__file__).resolve().parent.parent / "openwrt/pon/base-files"
-SHELL = ["busybox", "ash"] if shutil.which("busybox") else ["dash"]
+
+
+def stubs_win(shell):
+    """Some builds of busybox (Ubuntu's) run their own dmesg and insmod, whatever PATH says."""
+    if not shutil.which(shell[0]):
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        for name in "dmesg", "insmod":
+            stub = pathlib.Path(d, name)
+            stub.write_text("#!/bin/sh\necho stub\n")
+            stub.chmod(0o755)
+        r = subprocess.run(shell + ["-c", "dmesg; insmod /nonexistent"], text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, env={"PATH": f"{d}:{os.environ['PATH']}"})
+    return r.stdout == "stub\nstub\n"
+
+
+SHELL = next((s for s in (["busybox", "ash"], ["dash"]) if stubs_win(s)), None)
+if not SHELL:
+    sys.exit("needs a busybox that looks into PATH, or dash")
 SERIAL = "ABCD01EF2345"
 
 STUBS = {
