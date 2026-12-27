@@ -1,0 +1,54 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] airoha-eth/xpon: reject HW flowtable offload on xPON GDM2 (prevent nft deadlock) and quiet service install log
+
+1. Reject TC_SETUP_BLOCK / TC_SETUP_FT with -EOPNOTSUPP on
+   AIROHA_PRIV_F_XPON_MANAGED netdevs (eth1):
+   Enabling Hardware Flow Offloading in fw4 runs `nft -c ... flags offload`
+   against eth1, which deadlocks in uninterruptible D state and spawns
+   hundreds of stuck kworkers (Load > 700), risking dirty NAND power-loss
+   when the user power-cycles the router. Returning -EOPNOTSUPP cleanly
+   prevents the deadlock while keeping Software Flow Offloading fast and safe.
+
+2. Demote repetitive `OMCI service installed:` logging in
+   airoha_gpon_omci_hw_replace_service() back to dev_dbg so dmesg stays clean
+   (active GEM/T-CONT/queue telemetry is available via `ethtool -S eth1`).
+
+No changes to R10 optical/rogue safety, AES, BIP/BER, PLOAM TX lock,
+PHY calibration, or default-off en7523_allow_ext_preamble=false (0600).
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -5252,8 +5252,13 @@
+ 	case TC_SETUP_QDISC_HTB:
+ 		return airoha_tc_setup_qdisc_htb(dev, type_data);
+ 	case TC_SETUP_BLOCK:
+-	case TC_SETUP_FT:
++	case TC_SETUP_FT: {
++		struct airoha_gdm_dev *gdev = netdev_priv(dev);
++
++		if (gdev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++			return -EOPNOTSUPP;
+ 		return airoha_dev_setup_tc_block(dev, type_data);
++	}
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -2256,14 +2256,6 @@
+ 	__set_bit(service->gem_port_id, priv->service_gems);
+ 	mutex_unlock(&priv->link_state_lock);
+ 	gpon_refresh_netdev_link(priv, false);
+-	if (!service->pcp_valid || service->pcp == 0)
+-		dev_info(priv->dev,
+-			 "OMCI service installed: cookie=%#x GEM=%u T-CONT=%#x ch=%u q=%u VLAN=%s%u PCP=%s%u def=%u\n",
+-			 service->cookie, service->gem_port_id,
+-			 service->tcont_entity_id, cfg.tcont, service->queue,
+-			 service->vlan_valid ? "" : "any/", service->vlan_id,
+-			 service->pcp_valid ? "" : "any/", service->pcp,
+-			 service->default_service);
+ 	dev_dbg(priv->dev,
+ 		"OMCI service %#x: UNI %#x GEM %u T-CONT %#x channel %u queue %u VLAN %s%u PCP %s%u ANI %s%#x\n",
+ 		service->cookie, service->uni_entity_id, service->gem_port_id,

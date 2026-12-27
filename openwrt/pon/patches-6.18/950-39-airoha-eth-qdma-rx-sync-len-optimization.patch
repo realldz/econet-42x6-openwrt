@@ -1,0 +1,39 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: eth: sync only received packet length on QDMA RX
+
+airoha_qdma_rx_process() previously called dma_sync_single_for_cpu() for
+the full SKB_WITH_OVERHEAD(q->buf_size) (~1728 bytes) before validating
+the descriptor length. On non-coherent 32-bit ARM (EN7523), this forces
+unnecessary cache invalidation across dozens of cache lines for small
+frames such as TCP ACKs and OMCI/control traffic.
+
+Validate the descriptor length first and call dma_sync_single_for_cpu()
+for the exact received len bytes (safe with page_pool PP_FLAG_DMA_SYNC_DEV
+which syncs max_len on recycle).
+
+The same change is 0025 of AlphaWRT (https://github.com/idiazraz/gn630v-alphawrt,
+GPL-2.0) by idiazraz.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1861,9 +1861,6 @@
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+ 
+-		dma_sync_single_for_cpu(eth->dev, e->dma_addr,
+-					SKB_WITH_OVERHEAD(q->buf_size), dir);
+-
+ 		page = virt_to_head_page(e->buf);
+ 		len = airoha_is(eth, en7523) ?
+ 			FIELD_GET(EN7523_QDMA_DESC_LEN_MASK, desc_ctrl) :
+@@ -1873,6 +1870,8 @@
+ 		if (!len || data_len < len)
+ 			goto free_frag;
+ 
++		dma_sync_single_for_cpu(eth->dev, e->dma_addr, len, dir);
++
+ 		msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+ 		if (airoha_is(eth, en7523) &&
+ 		    q - &q->qdma->q_rx[0] == 15) {

@@ -1,0 +1,167 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: eth: batch per-subqueue BQL TX completions and shorten q->lock hold time
+
+airoha_qdma_tx_napi_poll() previously called netdev_tx_completed_queue(txq, 1, skb->len)
+and dev_kfree_skb_any(skb) per packet inside the q->lock critical section.
+Calling dql_completed() one frame at a time causes Linux DQL to evaluate
+slack against 2 * single_frame_bytes (e.g. 3036 bytes) and adds per-packet
+lock hold time and DQL cache-line overhead.
+
+1. Aggregate completed packet and byte counts per Linux TX subqueue
+   (netdev_queue) across each NAPI poll via a compact 8-slot stack batch
+   table, flushing netdev_tx_completed_queue(txq, pkts, bytes) once per
+   subqueue after the reclaim loop (with overflow flush preserving exact
+   1:1 packet and byte accounting, while continuing to skip BQL for
+   skip_bql OMCI OAM frames).
+2. Move skb freeing (using napi_consume_skb(skb, budget)) and stats/BQL
+   batch accounting outside spin_unlock_bh(&q->lock) to reduce TX ring
+   lock contention with __airoha_dev_xmit().
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2207,11 +2207,59 @@
+ 	e->skip_bql = false;
+ }
+ 
++#define AIROHA_TX_BQL_BATCH_SLOTS	8
++
++struct airoha_tx_bql_batch {
++	struct netdev_queue *txq;
++	u32 pkts;
++	u32 bytes;
++};
++
++static void airoha_tx_bql_batch_add(struct airoha_tx_bql_batch *batches,
++				    int *n_batches, struct netdev_queue *txq,
++				    unsigned int bytes)
++{
++	int i;
++
++	for (i = 0; i < *n_batches; i++) {
++		if (batches[i].txq == txq) {
++			batches[i].pkts++;
++			batches[i].bytes += bytes;
++			return;
++		}
++	}
++
++	if (*n_batches < AIROHA_TX_BQL_BATCH_SLOTS) {
++		batches[*n_batches].txq = txq;
++		batches[*n_batches].pkts = 1;
++		batches[*n_batches].bytes = bytes;
++		(*n_batches)++;
++		return;
++	}
++
++	netdev_tx_completed_queue(batches[0].txq, batches[0].pkts,
++				  batches[0].bytes);
++	batches[0].txq = txq;
++	batches[0].pkts = 1;
++	batches[0].bytes = bytes;
++}
++
++static void airoha_tx_bql_batch_flush(struct airoha_tx_bql_batch *batches,
++				      int n_batches)
++{
++	int i;
++
++	for (i = 0; i < n_batches; i++)
++		netdev_tx_completed_queue(batches[i].txq, batches[i].pkts,
++					  batches[i].bytes);
++}
++
+ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ {
++	struct airoha_tx_bql_batch bql_batches[AIROHA_TX_BQL_BATCH_SLOTS];
+ 	struct airoha_gdm_dev *xpon_batch_dev = NULL;
++	int id, done = 0, irq_queued, n_batches = 0;
+ 	struct airoha_tx_irq_queue *irq_q;
+-	int id, done = 0, irq_queued;
+ 	u64 xpon_batch_pkts = 0;
+ 	struct airoha_qdma *qdma;
+ 	struct airoha_eth *eth;
+@@ -2231,9 +2279,9 @@
+ 		struct airoha_qdma_desc *desc;
+ 		struct airoha_queue_entry *e;
+ 		struct airoha_queue *q;
+-		u32 qid, val, index, desc_ctrl;
+-		struct sk_buff *skb;
+-		bool skip_bql;
++		u32 qid, val, index, desc_ctrl = 0;
++		struct sk_buff *skb = NULL;
++		bool skip_bql = false;
+ 		int retry;
+ 
+ 		/*
+@@ -2302,28 +2350,6 @@
+ 		WRITE_ONCE(desc->msg2, 0);
+ 		q->queued--;
+ 
+-		if (skb) {
+-			struct netdev_queue *txq;
+-
+-			if (skb->dev) {
+-				struct airoha_gdm_dev *gdev = netdev_priv(skb->dev);
+-
+-				if (desc_ctrl & QDMA_DESC_DROP_MASK)
+-					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_drop);
+-				else
+-					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_done);
+-				if (gdev->flags & AIROHA_PRIV_F_XPON_MANAGED) {
+-					xpon_batch_dev = gdev;
+-					xpon_batch_pkts++;
+-				}
+-			}
+-			if (!skip_bql) {
+-				txq = skb_get_tx_queue(skb->dev, skb);
+-				netdev_tx_completed_queue(txq, 1, skb->len);
+-			}
+-			dev_kfree_skb_any(skb);
+-		}
+-
+ 		if (q->txq_stopped && q->ndesc - q->queued >= q->free_thr) {
+ 			/* Since multiple net_device TX queues can share the
+ 			 * same hw QDMA TX queue, there is no guarantee we have
+@@ -2338,6 +2364,30 @@
+ 
+ unlock_consume:
+ 		spin_unlock_bh(&q->lock);
++
++		if (skb) {
++			if (skb->dev) {
++				struct airoha_gdm_dev *gdev = netdev_priv(skb->dev);
++
++				if (desc_ctrl & QDMA_DESC_DROP_MASK)
++					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_drop);
++				else
++					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_done);
++				if (gdev->flags & AIROHA_PRIV_F_XPON_MANAGED) {
++					xpon_batch_dev = gdev;
++					xpon_batch_pkts++;
++				}
++				if (!skip_bql) {
++					struct netdev_queue *txq;
++
++					txq = skb_get_tx_queue(skb->dev, skb);
++					airoha_tx_bql_batch_add(bql_batches,
++								&n_batches,
++								txq, skb->len);
++				}
++			}
++			napi_consume_skb(skb, budget);
++		}
+ consume:
+ 		WRITE_ONCE(irq_q->q[head], U32_MAX);
+ 		head = (head + 1) % irq_q->size;
+@@ -2345,6 +2395,9 @@
+ 		done++;
+ 	}
+ 
++	if (n_batches)
++		airoha_tx_bql_batch_flush(bql_batches, n_batches);
++
+ 	if (done) {
+ 		int i, len = done >> 7;
+ 

@@ -1,0 +1,151 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: ppe: en7523: bind to learned slots, requeue lost flows
+
+Two reasons why a flow stayed on the CPU path:
+
+- a pending flow was only looked for when the slot was INVALID. With learning
+  on (SEARCH_MISS = 3) the engine offers an UNBIND entry it created itself.
+  The airoha_all driver accepts both.
+- once bound, a flow left pending_flows for good. After a wipe (any PPPoE,
+  VLAN, OMCI or firewall event) or after aging it could never bind again.
+
+Accept both states, and put a flow back on the pending list when its slot no
+longer holds it.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1838,6 +1838,35 @@
+ 	return NULL;
+ }
+ 
++/* ppe_lock held. The slot e was bound in no longer holds it (wiped, aged out
++ * or taken by another flow): make the flow findable again. On EN7523 only
++ * pending_flows is searched when a packet offers a slot, so a flow left in
++ * foe_flow[] would stay on the CPU path until it is torn down.
++ */
++static void airoha_ppe_en7523_requeue_flow(struct airoha_ppe *ppe,
++					   struct airoha_flow_table_entry *e)
++{
++	lockdep_assert_held(&ppe_lock);
++
++	e->hash = 0xffff;
++	e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++	e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++				  AIROHA_FOE_STATE_BIND);
++	hlist_del_init(&e->list);
++	hlist_add_head(&e->list, &ppe->pending_flows);
++}
++
++/* ppe_lock held, foe_flow[sw_idx] is not bound in hardware */
++static void airoha_ppe_en7523_requeue_slot(struct airoha_ppe *ppe, u32 sw_idx)
++{
++	struct airoha_flow_table_entry *e;
++	struct hlist_node *n;
++
++	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[sw_idx], list)
++		if (e->type == FLOW_TYPE_L4)
++			airoha_ppe_en7523_requeue_flow(ppe, e);
++}
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 sw_idx, bool rx_wlan)
+@@ -1859,25 +1888,31 @@
+ 	if (state == AIROHA_FOE_STATE_BIND)
+ 		goto unlock;
+ 
+-	if (state == AIROHA_FOE_STATE_INVALID) {
+-		if (airoha_is(ppe->eth, en7523)) {
+-			e = airoha_ppe_find_pending_flow_by_skb(ppe, skb);
+-			if (e) {
+-				int err;
+-
+-				err = airoha_ppe_foe_commit_entry(ppe, &e->data,
+-								  sw_idx, rx_wlan);
+-				if (!err) {
+-					hlist_del_init(&e->list);
+-					hlist_add_head(&e->list,
+-						       &ppe->foe_flow[sw_idx]);
+-					e->hash = sw_idx;
+-				}
++	if (airoha_is(ppe->eth, en7523)) {
++		/* The slot is offered either empty (INVALID) or as an entry
++		 * the engine created itself on the search miss (UNBIND). Both
++		 * must lead to a bind; the hardware hash is not known, so the
++		 * flow is found by its tuple. A FIN slot is a connection that
++		 * is closing: leave it to the hardware aging.
++		 */
++		if (state == AIROHA_FOE_STATE_FIN)
++			goto unlock;
++		airoha_ppe_en7523_requeue_slot(ppe, sw_idx);
++		e = airoha_ppe_find_pending_flow_by_skb(ppe, skb);
++		if (e) {
++			if (!airoha_ppe_foe_commit_entry(ppe, &e->data, sw_idx,
++							 rx_wlan)) {
++				hlist_del_init(&e->list);
++				hlist_add_head(&e->list,
++					       &ppe->foe_flow[sw_idx]);
++				e->hash = sw_idx;
+ 			}
++			goto unlock;
+ 		}
++	}
+ 
++	if (state == AIROHA_FOE_STATE_INVALID)
+ 		goto unlock;
+-	}
+ 
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+@@ -2031,6 +2066,16 @@
+ 		goto unlock;
+ 
+ 	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
++	if (airoha_is(ppe->eth, en7523) &&
++	    (!airoha_ppe_foe_compare_entry(e, &hwe) ||
++	     FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) ==
++	     AIROHA_FOE_STATE_INVALID ||
++	     FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) ==
++	     AIROHA_FOE_STATE_UNBIND)) {
++		airoha_ppe_en7523_requeue_flow(ppe, e);
++		goto unlock;
++	}
++
+ 	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
+ 		e->hash = 0xffff;
+ 		goto unlock;
+@@ -2880,6 +2925,22 @@
+ 	return err;
+ }
+ 
++static void airoha_ppe_en7523_requeue_all(struct airoha_ppe *ppe)
++{
++	u32 i, n = airoha_ppe_get_total_num_entries(ppe);
++
++	spin_lock_bh(&ppe_lock);
++	for (i = 0; i < n; i++) {
++		if (i && !(i % 256)) {
++			spin_unlock_bh(&ppe_lock);
++			cond_resched();
++			spin_lock_bh(&ppe_lock);
++		}
++		airoha_ppe_en7523_requeue_slot(ppe, i);
++	}
++	spin_unlock_bh(&ppe_lock);
++}
++
+ /* Process context, en7523_flush_mutex held. Stop the engine, wipe the
+  * whole table, verify by read-back, and restart the engine only if the
+  * offload is still wanted, nothing faulted and no new quiesce request
+@@ -2952,6 +3013,9 @@
+ 		live = 1;
+ 	}
+ 	WRITE_ONCE(ppe->en7523_last_stale, live);
++	/* engine still off and binds refused: no slot is bound any more */
++	if (!live)
++		airoha_ppe_en7523_requeue_all(ppe);
+ 
+ 	spin_lock_irqsave(&ppe->en7523_gate_lock, flags);
+ 	if (live) {

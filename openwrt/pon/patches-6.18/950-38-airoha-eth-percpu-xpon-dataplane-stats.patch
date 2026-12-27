@@ -1,0 +1,467 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: eth: move xPON hot-path dataplane counters to per-CPU u64_stats
+
+On 32-bit ARMv7 SMP (EN7523), updating ~8 shared atomic64_t counters per
+GPON TX frame and completion triggers repeated ldrexd/strexd loops and
+cross-core cache-line bouncing between TX enqueue and TX NAPI completion.
+
+1. Move all 25 monotonic xPON TX dataplane counters into a per-CPU
+   struct airoha_xpon_pcpu_stats protected by u64_stats_sync (allocated
+   via devm_netdev_alloc_pcpu_stats() in airoha_alloc_gdm_device()).
+2. Avoid writing tx_last_gem / tx_last_tcont / tx_last_queue when
+   unchanged on steady-state flows.
+3. Preserve atomic64_try_cmpxchg() for max/watermark gauges and sum
+   per-CPU counters locklessly in airoha_dev_get_stats64() and
+   airoha_ethtool_get_ethtool_stats() with identical ethtool -S names.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -673,38 +673,42 @@
+ 	bool oam;
+ };
+ 
++struct airoha_xpon_pcpu_stats {
++	struct u64_stats_sync syncp;
++	u64_stats_t tx_enter;
++	u64_stats_t tx_oam;
++	u64_stats_t tx_cls_hit;
++	u64_stats_t tx_cls_miss;
++	u64_stats_t tx_vlan_tagged;
++	u64_stats_t tx_vlan_untagged;
++	u64_stats_t tx_vlan_xlate;
++	u64_stats_t tx_qdma_enq;
++	u64_stats_t tx_qdma_done;
++	u64_stats_t tx_qdma_drop;
++	u64_stats_t tx_drop_stopped;
++	u64_stats_t tx_drop_soc;
++	u64_stats_t tx_drop_cow;
++	u64_stats_t tx_drop_no_desc;
++	u64_stats_t tx_drop_dma;
++	u64_stats_t tx_busy;
++	u64_stats_t tx_queue_stop;
++	u64_stats_t tx_queue_wake;
++	u64_stats_t tx_bql_stop;
++	u64_stats_t tx_completion_batches;
++	u64_stats_t tx_completion_packets;
++	u64_stats_t tx_doorbell_writes;
++	u64_stats_t tx_skb_nonlinear;
++	u64_stats_t tx_gso;
++	u64_stats_t tx_checksum_partial;
++};
++
+ struct airoha_xpon_dp_stats {
+-	atomic64_t tx_enter;
+-	atomic64_t tx_oam;
+-	atomic64_t tx_cls_hit;
+-	atomic64_t tx_cls_miss;
+-	atomic64_t tx_vlan_tagged;
+-	atomic64_t tx_vlan_untagged;
+-	atomic64_t tx_vlan_xlate;
+-	atomic64_t tx_qdma_enq;
+-	atomic64_t tx_qdma_done;
+-	atomic64_t tx_qdma_drop;
+-	atomic64_t tx_drop_stopped;
+-	atomic64_t tx_drop_soc;
+-	atomic64_t tx_drop_cow;
+-	atomic64_t tx_drop_no_desc;
+-	atomic64_t tx_drop_dma;
+-	atomic64_t tx_busy;
+ 	atomic64_t tx_last_miss_vlan;
+ 	atomic64_t tx_last_gem;
+ 	atomic64_t tx_last_tcont;
+ 	atomic64_t tx_last_queue;
+-	atomic64_t tx_queue_stop;
+-	atomic64_t tx_queue_wake;
+-	atomic64_t tx_bql_stop;
+-	atomic64_t tx_completion_batches;
+-	atomic64_t tx_completion_packets;
+ 	atomic64_t tx_completion_max_batch;
+ 	atomic64_t tx_ring_high_watermark;
+-	atomic64_t tx_doorbell_writes;
+-	atomic64_t tx_skb_nonlinear;
+-	atomic64_t tx_gso;
+-	atomic64_t tx_checksum_partial;
+ };
+ 
+ struct airoha_gdm_dev {
+@@ -721,6 +725,7 @@
+ 	int nbq;
+ 
+ 	struct airoha_hw_stats stats;
++	struct airoha_xpon_pcpu_stats __percpu *xpon_pcpu_stats;
+ 	struct airoha_xpon_dp_stats xpon_dp_stats;
+ 
+ 	struct airoha_xpon_oam_handler __rcu *xpon_oam;
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -58,6 +58,67 @@
+ 		;
+ }
+ 
++#define airoha_xpon_pcpu_add(dev, field, val)				\
++	do {								\
++		struct airoha_xpon_pcpu_stats *_p;			\
++									\
++		local_bh_disable();					\
++		_p = this_cpu_ptr((dev)->xpon_pcpu_stats);		\
++		u64_stats_update_begin(&_p->syncp);			\
++		u64_stats_add(&_p->field, (val));			\
++		u64_stats_update_end(&_p->syncp);			\
++		local_bh_enable();					\
++	} while (0)
++
++#define airoha_xpon_pcpu_inc(dev, field)				\
++	airoha_xpon_pcpu_add(dev, field, 1)
++
++static void airoha_xpon_pcpu_stats_sum(struct airoha_gdm_dev *dev,
++				       u64 out[25])
++{
++	int cpu;
++
++	memset(out, 0, sizeof(u64) * 25);
++	for_each_possible_cpu(cpu) {
++		const struct airoha_xpon_pcpu_stats *p =
++			per_cpu_ptr(dev->xpon_pcpu_stats, cpu);
++		unsigned int start;
++		u64 tmp[25];
++
++		do {
++			start = u64_stats_fetch_begin(&p->syncp);
++			tmp[0]  = u64_stats_read(&p->tx_enter);
++			tmp[1]  = u64_stats_read(&p->tx_oam);
++			tmp[2]  = u64_stats_read(&p->tx_cls_hit);
++			tmp[3]  = u64_stats_read(&p->tx_cls_miss);
++			tmp[4]  = u64_stats_read(&p->tx_vlan_tagged);
++			tmp[5]  = u64_stats_read(&p->tx_vlan_untagged);
++			tmp[6]  = u64_stats_read(&p->tx_vlan_xlate);
++			tmp[7]  = u64_stats_read(&p->tx_qdma_enq);
++			tmp[8]  = u64_stats_read(&p->tx_qdma_done);
++			tmp[9]  = u64_stats_read(&p->tx_qdma_drop);
++			tmp[10] = u64_stats_read(&p->tx_drop_stopped);
++			tmp[11] = u64_stats_read(&p->tx_drop_soc);
++			tmp[12] = u64_stats_read(&p->tx_drop_cow);
++			tmp[13] = u64_stats_read(&p->tx_drop_no_desc);
++			tmp[14] = u64_stats_read(&p->tx_drop_dma);
++			tmp[15] = u64_stats_read(&p->tx_busy);
++			tmp[16] = u64_stats_read(&p->tx_queue_stop);
++			tmp[17] = u64_stats_read(&p->tx_queue_wake);
++			tmp[18] = u64_stats_read(&p->tx_bql_stop);
++			tmp[19] = u64_stats_read(&p->tx_completion_batches);
++			tmp[20] = u64_stats_read(&p->tx_completion_packets);
++			tmp[21] = u64_stats_read(&p->tx_doorbell_writes);
++			tmp[22] = u64_stats_read(&p->tx_skb_nonlinear);
++			tmp[23] = u64_stats_read(&p->tx_gso);
++			tmp[24] = u64_stats_read(&p->tx_checksum_partial);
++		} while (u64_stats_fetch_retry(&p->syncp, start));
++
++		for (int i = 0; i < 25; i++)
++			out[i] += tmp[i];
++	}
++}
++
+ #define AIROHA_XPON_TX_OFFLOAD_FEATURES		\
+ 	(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | \
+ 	 NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6)
+@@ -2181,7 +2242,7 @@
+ 
+ 				if (xpon_dev &&
+ 				    __netif_subqueue_stopped(netdev, j))
+-					atomic64_inc(&dev->xpon_dp_stats.tx_queue_wake);
++					airoha_xpon_pcpu_inc(dev, tx_queue_wake);
+ 
+ 				netif_wake_subqueue(netdev, j);
+ 			}
+@@ -2370,9 +2431,9 @@
+ 				struct airoha_gdm_dev *gdev = netdev_priv(skb->dev);
+ 
+ 				if (desc_ctrl & QDMA_DESC_DROP_MASK)
+-					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_drop);
++					airoha_xpon_pcpu_inc(gdev, tx_qdma_drop);
+ 				else
+-					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_done);
++					airoha_xpon_pcpu_inc(gdev, tx_qdma_done);
+ 				if (gdev->flags & AIROHA_PRIV_F_XPON_MANAGED) {
+ 					xpon_batch_dev = gdev;
+ 					xpon_batch_pkts++;
+@@ -2412,9 +2473,13 @@
+ 	}
+ 
+ 	if (xpon_batch_dev && xpon_batch_pkts) {
+-		atomic64_inc(&xpon_batch_dev->xpon_dp_stats.tx_completion_batches);
+-		atomic64_add(xpon_batch_pkts,
+-			     &xpon_batch_dev->xpon_dp_stats.tx_completion_packets);
++		struct airoha_xpon_pcpu_stats *p;
++
++		p = this_cpu_ptr(xpon_batch_dev->xpon_pcpu_stats);
++		u64_stats_update_begin(&p->syncp);
++		u64_stats_inc(&p->tx_completion_batches);
++		u64_stats_add(&p->tx_completion_packets, xpon_batch_pkts);
++		u64_stats_update_end(&p->syncp);
+ 		airoha_atomic64_max(&xpon_batch_dev->xpon_dp_stats.tx_completion_max_batch,
+ 				    xpon_batch_pkts);
+ 	}
+@@ -3750,9 +3815,11 @@
+ 				   struct rtnl_link_stats64 *storage)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	u64 xpon_sum[25];
+ 	unsigned int start;
+ 
+ 	airoha_update_hw_stats(dev);
++	airoha_xpon_pcpu_stats_sum(dev, xpon_sum);
+ 	do {
+ 		start = u64_stats_fetch_begin(&dev->stats.syncp);
+ 		storage->rx_packets = dev->stats.rx_ok_pkts;
+@@ -3763,12 +3830,8 @@
+ 		storage->rx_errors = dev->stats.rx_errors;
+ 		storage->rx_dropped = dev->stats.rx_drops;
+ 		storage->tx_dropped = dev->stats.tx_drops +
+-			atomic64_read(&dev->xpon_dp_stats.tx_cls_miss) +
+-			atomic64_read(&dev->xpon_dp_stats.tx_drop_stopped) +
+-			atomic64_read(&dev->xpon_dp_stats.tx_drop_soc) +
+-			atomic64_read(&dev->xpon_dp_stats.tx_drop_cow) +
+-			atomic64_read(&dev->xpon_dp_stats.tx_drop_no_desc) +
+-			atomic64_read(&dev->xpon_dp_stats.tx_drop_dma);
++			xpon_sum[3] + xpon_sum[10] + xpon_sum[11] +
++			xpon_sum[12] + xpon_sum[13] + xpon_sum[14];
+ 		storage->rx_crc_errors = dev->stats.rx_crc_error;
+ 		storage->rx_over_errors = dev->stats.rx_over_errors;
+ 	} while (u64_stats_fetch_retry(&dev->stats.syncp, start));
+@@ -4131,22 +4194,25 @@
+ 	}
+ 
+ 	if (vlan_valid)
+-		atomic64_inc(&dev->xpon_dp_stats.tx_vlan_tagged);
++		airoha_xpon_pcpu_inc(dev, tx_vlan_tagged);
+ 	else
+-		atomic64_inc(&dev->xpon_dp_stats.tx_vlan_untagged);
++		airoha_xpon_pcpu_inc(dev, tx_vlan_untagged);
+ 
+ 	if (airoha_eth_xpon_lookup_service(dev, vlan_valid, vlan_id,
+ 					   vlan_valid, pcp, info)) {
+-		atomic64_inc(&dev->xpon_dp_stats.tx_cls_miss);
++		airoha_xpon_pcpu_inc(dev, tx_cls_miss);
+ 		atomic64_set(&dev->xpon_dp_stats.tx_last_miss_vlan,
+ 			     vlan_valid ? vlan_id : 0xffff);
+ 		return -ENOENT;
+ 	}
+ 
+-	atomic64_inc(&dev->xpon_dp_stats.tx_cls_hit);
+-	atomic64_set(&dev->xpon_dp_stats.tx_last_gem, info->gem_port_id);
+-	atomic64_set(&dev->xpon_dp_stats.tx_last_tcont, info->tcont);
+-	atomic64_set(&dev->xpon_dp_stats.tx_last_queue, info->queue);
++	airoha_xpon_pcpu_inc(dev, tx_cls_hit);
++	if (unlikely(atomic64_read(&dev->xpon_dp_stats.tx_last_gem) != info->gem_port_id))
++		atomic64_set(&dev->xpon_dp_stats.tx_last_gem, info->gem_port_id);
++	if (unlikely(atomic64_read(&dev->xpon_dp_stats.tx_last_tcont) != info->tcont))
++		atomic64_set(&dev->xpon_dp_stats.tx_last_tcont, info->tcont);
++	if (unlikely(atomic64_read(&dev->xpon_dp_stats.tx_last_queue) != info->queue))
++		atomic64_set(&dev->xpon_dp_stats.tx_last_queue, info->queue);
+ 	return 0;
+ }
+ 
+@@ -4311,20 +4377,27 @@
+ 
+ 	rcu_read_lock();
+ 	if (xpon_oam) {
+-		atomic64_inc(&dev->xpon_dp_stats.tx_oam);
++		airoha_xpon_pcpu_inc(dev, tx_oam);
+ 	} else if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED) {
+-		atomic64_inc(&dev->xpon_dp_stats.tx_enter);
+-		if (skb_is_nonlinear(skb))
+-			atomic64_inc(&dev->xpon_dp_stats.tx_skb_nonlinear);
+-		if (skb_is_gso(skb))
+-			atomic64_inc(&dev->xpon_dp_stats.tx_gso);
+-		if (skb->ip_summed == CHECKSUM_PARTIAL)
+-			atomic64_inc(&dev->xpon_dp_stats.tx_checksum_partial);
++		struct airoha_xpon_pcpu_stats *p;
++
++		local_bh_disable();
++		p = this_cpu_ptr(dev->xpon_pcpu_stats);
++		u64_stats_update_begin(&p->syncp);
++		u64_stats_inc(&p->tx_enter);
++		if (unlikely(skb_is_nonlinear(skb)))
++			u64_stats_inc(&p->tx_skb_nonlinear);
++		if (unlikely(skb_is_gso(skb)))
++			u64_stats_inc(&p->tx_gso);
++		if (unlikely(skb->ip_summed == CHECKSUM_PARTIAL))
++			u64_stats_inc(&p->tx_checksum_partial);
++		u64_stats_update_end(&p->syncp);
++		local_bh_enable();
+ 	}
+ 
+ 	if (unlikely(READ_ONCE(dev->xpon_tx_stopped))) {
+ 		if (!xpon_oam)
+-			atomic64_inc(&dev->xpon_dp_stats.tx_drop_stopped);
++			airoha_xpon_pcpu_inc(dev, tx_drop_stopped);
+ 		goto error;
+ 	}
+ 
+@@ -4340,7 +4413,7 @@
+ 	if (xpon) {
+ 		if (!airoha_is(qdma->eth, en7523)) {
+ 			if (!xpon_oam)
+-				atomic64_inc(&dev->xpon_dp_stats.tx_drop_soc);
++				airoha_xpon_pcpu_inc(dev, tx_drop_soc);
+ 			goto error;
+ 		}
+ 
+@@ -4370,7 +4443,7 @@
+ 	/* TSO: fill MSS info in tcp checksum field */
+ 	if (!xpon_oam && skb_is_gso(skb)) {
+ 		if (skb_cow_head(skb, 0)) {
+-			atomic64_inc(&dev->xpon_dp_stats.tx_drop_cow);
++			airoha_xpon_pcpu_inc(dev, tx_drop_cow);
+ 			goto error;
+ 		}
+ 
+@@ -4397,7 +4470,7 @@
+ 	q = &qdma->q_tx[qid];
+ 	if (WARN_ON_ONCE(!q->ndesc)) {
+ 		if (!xpon_oam)
+-			atomic64_inc(&dev->xpon_dp_stats.tx_drop_no_desc);
++			airoha_xpon_pcpu_inc(dev, tx_drop_no_desc);
+ 		goto error;
+ 	}
+ 
+@@ -4409,9 +4482,9 @@
+ 	if (q->queued + nr_frags >= q->ndesc) {
+ 		/* not enough space in the queue */
+ 		if (!xpon_oam) {
+-			atomic64_inc(&dev->xpon_dp_stats.tx_busy);
++			airoha_xpon_pcpu_inc(dev, tx_busy);
+ 			if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
+-				atomic64_inc(&dev->xpon_dp_stats.tx_queue_stop);
++				airoha_xpon_pcpu_inc(dev, tx_queue_stop);
+ 			netif_tx_stop_queue(txq);
+ 			q->txq_stopped = true;
+ 		}
+@@ -4444,7 +4517,7 @@
+ 		}
+ 		if (unlikely(dma_mapping_error(netdev->dev.parent, addr))) {
+ 			if (!xpon_oam)
+-				atomic64_inc(&dev->xpon_dp_stats.tx_drop_dma);
++				airoha_xpon_pcpu_inc(dev, tx_drop_dma);
+ 			goto error_unmap;
+ 		}
+ 
+@@ -4485,10 +4558,10 @@
+ 		netdev_tx_sent_queue(txq, skb->len);
+ 		if ((dev->flags & AIROHA_PRIV_F_XPON_MANAGED) &&
+ 		    test_bit(__QUEUE_STATE_STACK_XOFF, &txq->state))
+-			atomic64_inc(&dev->xpon_dp_stats.tx_bql_stop);
++			airoha_xpon_pcpu_inc(dev, tx_bql_stop);
+ 		if (q->ndesc - q->queued < q->free_thr) {
+ 			if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
+-				atomic64_inc(&dev->xpon_dp_stats.tx_queue_stop);
++				airoha_xpon_pcpu_inc(dev, tx_queue_stop);
+ 			netif_tx_stop_queue(txq);
+ 			q->txq_stopped = true;
+ 		}
+@@ -4501,11 +4574,11 @@
+ 				TX_RING_CPU_IDX_MASK,
+ 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
+ 		if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
+-			atomic64_inc(&dev->xpon_dp_stats.tx_doorbell_writes);
++			airoha_xpon_pcpu_inc(dev, tx_doorbell_writes);
+ 	}
+ 
+ 	if (!xpon_oam && (dev->flags & AIROHA_PRIV_F_XPON_MANAGED))
+-		atomic64_inc(&dev->xpon_dp_stats.tx_qdma_enq);
++		airoha_xpon_pcpu_inc(dev, tx_qdma_enq);
+ 
+ 	spin_unlock_bh(&q->lock);
+ 	rcu_read_unlock();
+@@ -5673,11 +5746,13 @@
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_qdma *qdma;
++	u64 xpon_sum[25];
+ 	unsigned int start;
+ 	u64 hw[7];
+ 	int i = 0;
+ 
+ 	airoha_update_hw_stats(dev);
++	airoha_xpon_pcpu_stats_sum(dev, xpon_sum);
+ 	do {
+ 		start = u64_stats_fetch_begin(&dev->stats.syncp);
+ 		hw[0] = dev->stats.rx_ok_pkts;
+@@ -5697,22 +5772,22 @@
+ 	data[9]  = atomic64_read(&dev->xpon_oam_rx_delivered);
+ 	data[10] = atomic64_read(&dev->xpon_oam_rx_dropped);
+ 	data[11] = atomic64_read(&dev->xpon_oam_rx_no_handler);
+-	data[12] = atomic64_read(&dev->xpon_dp_stats.tx_enter);
+-	data[13] = atomic64_read(&dev->xpon_dp_stats.tx_oam);
+-	data[14] = atomic64_read(&dev->xpon_dp_stats.tx_cls_hit);
+-	data[15] = atomic64_read(&dev->xpon_dp_stats.tx_cls_miss);
+-	data[16] = atomic64_read(&dev->xpon_dp_stats.tx_vlan_tagged);
+-	data[17] = atomic64_read(&dev->xpon_dp_stats.tx_vlan_untagged);
+-	data[18] = atomic64_read(&dev->xpon_dp_stats.tx_vlan_xlate);
+-	data[19] = atomic64_read(&dev->xpon_dp_stats.tx_qdma_enq);
+-	data[20] = atomic64_read(&dev->xpon_dp_stats.tx_qdma_done);
+-	data[21] = atomic64_read(&dev->xpon_dp_stats.tx_qdma_drop);
+-	data[22] = atomic64_read(&dev->xpon_dp_stats.tx_drop_stopped);
+-	data[23] = atomic64_read(&dev->xpon_dp_stats.tx_drop_soc);
+-	data[24] = atomic64_read(&dev->xpon_dp_stats.tx_drop_cow);
+-	data[25] = atomic64_read(&dev->xpon_dp_stats.tx_drop_no_desc);
+-	data[26] = atomic64_read(&dev->xpon_dp_stats.tx_drop_dma);
+-	data[27] = atomic64_read(&dev->xpon_dp_stats.tx_busy);
++	data[12] = xpon_sum[0];
++	data[13] = xpon_sum[1];
++	data[14] = xpon_sum[2];
++	data[15] = xpon_sum[3];
++	data[16] = xpon_sum[4];
++	data[17] = xpon_sum[5];
++	data[18] = xpon_sum[6];
++	data[19] = xpon_sum[7];
++	data[20] = xpon_sum[8];
++	data[21] = xpon_sum[9];
++	data[22] = xpon_sum[10];
++	data[23] = xpon_sum[11];
++	data[24] = xpon_sum[12];
++	data[25] = xpon_sum[13];
++	data[26] = xpon_sum[14];
++	data[27] = xpon_sum[15];
+ 	data[28] = atomic64_read(&dev->xpon_dp_stats.tx_last_miss_vlan);
+ 	data[29] = atomic64_read(&dev->xpon_dp_stats.tx_last_gem);
+ 	data[30] = atomic64_read(&dev->xpon_dp_stats.tx_last_tcont);
+@@ -5737,17 +5812,17 @@
+ 	}
+ 	rcu_read_unlock();
+ 
+-	data[38] = atomic64_read(&dev->xpon_dp_stats.tx_queue_stop);
+-	data[39] = atomic64_read(&dev->xpon_dp_stats.tx_queue_wake);
+-	data[40] = atomic64_read(&dev->xpon_dp_stats.tx_bql_stop);
+-	data[41] = atomic64_read(&dev->xpon_dp_stats.tx_completion_batches);
+-	data[42] = atomic64_read(&dev->xpon_dp_stats.tx_completion_packets);
++	data[38] = xpon_sum[16];
++	data[39] = xpon_sum[17];
++	data[40] = xpon_sum[18];
++	data[41] = xpon_sum[19];
++	data[42] = xpon_sum[20];
+ 	data[43] = atomic64_read(&dev->xpon_dp_stats.tx_completion_max_batch);
+ 	data[44] = atomic64_read(&dev->xpon_dp_stats.tx_ring_high_watermark);
+-	data[45] = atomic64_read(&dev->xpon_dp_stats.tx_doorbell_writes);
+-	data[46] = atomic64_read(&dev->xpon_dp_stats.tx_skb_nonlinear);
+-	data[47] = atomic64_read(&dev->xpon_dp_stats.tx_gso);
+-	data[48] = atomic64_read(&dev->xpon_dp_stats.tx_checksum_partial);
++	data[45] = xpon_sum[21];
++	data[46] = xpon_sum[22];
++	data[47] = xpon_sum[23];
++	data[48] = xpon_sum[24];
+ }
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {
+@@ -6046,6 +6121,10 @@
+ 
+ 	netdev->dev.of_node = of_node_get(np);
+ 	dev = netdev_priv(netdev);
++	dev->xpon_pcpu_stats = devm_netdev_alloc_pcpu_stats(eth->dev,
++							    struct airoha_xpon_pcpu_stats);
++	if (!dev->xpon_pcpu_stats)
++		return -ENOMEM;
+ 	u64_stats_init(&dev->stats.syncp);
+ 	dev->port = port;
+ 	dev->eth = eth;

@@ -1,0 +1,331 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: eth: set EN7523 GPON WAN BQL min_limit and add TX diagnostics
+
+Diagnostic patch for EN7523 GPON-managed WAN (GDM2 / QDMA1) upstream
+BQL starvation (observed tx-7 limit=3036 bytes under Wi-Fi -> PPPoE ->
+GPON upload):
+
+1. Set a 32 KiB BQL minimum (EN7523_GPON_BQL_MIN_LIMIT) via the standard
+   kernel helper netdev_queue_set_dql_min_limit() across all TX subqueues
+   of EN7523 GPON-managed WAN netdevs in airoha_eth_register_xpon() and
+   airoha_dev_open(), preserving dynamic scaling above min_limit,
+   max_limit, CONFIG_BQL=n builds, and runtime sysfs overrides.
+2. Isolate internal OMCI OAM transmissions (airoha_eth_xmit_xpon_oam,
+   which bypass qdisc / HARD_TX_LOCK) from BQL accounting and qdisc
+   stop/wake via a per-descriptor skip_bql flag, eliminating concurrent
+   unlocked dql->num_queued updates against GPON data frames on tx-7.
+3. Fix airoha_qdma_wake_netdev_txqs() for xPON-managed netdevs so waking
+   classifier-selected QDMA rings (e.g. q_tx[0]) wakes stopped Linux TX
+   subqueues (e.g. tx-7) without touching BQL STACK_XOFF (netif_tx_wake_queue
+   clears DRV_XOFF only), and add explicit dma_wmb() before TX doorbell.
+4. Expose 11 32-bit-ARM-safe (atomic64 + atomic64_try_cmpxchg max) TX/BQL
+   and completion diagnostic counters via ethtool -S.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -228,6 +228,7 @@
+ 	dma_addr_t dma_addr;
+ 	u16 dma_len;
+ 	bool dma_map_page;
++	bool skip_bql;
+ };
+ 
+ struct airoha_queue {
+@@ -693,6 +694,17 @@
+ 	atomic64_t tx_last_gem;
+ 	atomic64_t tx_last_tcont;
+ 	atomic64_t tx_last_queue;
++	atomic64_t tx_queue_stop;
++	atomic64_t tx_queue_wake;
++	atomic64_t tx_bql_stop;
++	atomic64_t tx_completion_batches;
++	atomic64_t tx_completion_packets;
++	atomic64_t tx_completion_max_batch;
++	atomic64_t tx_ring_high_watermark;
++	atomic64_t tx_doorbell_writes;
++	atomic64_t tx_skb_nonlinear;
++	atomic64_t tx_gso;
++	atomic64_t tx_checksum_partial;
+ };
+ 
+ struct airoha_gdm_dev {
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -48,6 +48,15 @@
+ #define EN7523_GPON_DBA_RATE_KBPS		0xa00000
+ #define EN7523_GPON_DBA_CBS_BYTES		0x8000
+ #define EN7523_GPON_DBA_PBS_BYTES		0xffff
++#define EN7523_GPON_BQL_MIN_LIMIT		32768U
++
++static inline void airoha_atomic64_max(atomic64_t *v, u64 val)
++{
++	s64 cur = atomic64_read(v);
++
++	while ((s64)val > cur && !atomic64_try_cmpxchg(v, &cur, (s64)val))
++		;
++}
+ 
+ #define AIROHA_XPON_TX_OFFLOAD_FEATURES		\
+ 	(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | \
+@@ -560,6 +569,26 @@
+ 	mutex_unlock(&dev->xpon_lock);
+ }
+ 
++static void airoha_eth_init_xpon_bql(struct net_device *netdev,
++				     bool reset_subq)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	unsigned int i;
++
++	if (!airoha_is(dev->eth, en7523) ||
++	    !(dev->flags & AIROHA_PRIV_F_XPON_MANAGED) ||
++	    dev->xpon_mode != AIROHA_XPON_MODE_GPON)
++		return;
++
++	for (i = 0; i < netdev->num_tx_queues; i++) {
++		struct netdev_queue *txq = netdev_get_tx_queue(netdev, i);
++
++		netdev_queue_set_dql_min_limit(txq, EN7523_GPON_BQL_MIN_LIMIT);
++		if (reset_subq)
++			netdev_tx_reset_subqueue(netdev, i);
++	}
++}
++
+ int airoha_eth_register_xpon(struct net_device *netdev,
+ 			     enum airoha_xpon_mode mode,
+ 			     const struct airoha_xpon_link_ops *ops,
+@@ -596,6 +625,8 @@
+ 	if (ret)
+ 		return ret;
+ 
++	airoha_eth_init_xpon_bql(netdev, !netif_running(netdev));
++
+ 	if (netif_running(netdev))
+ 		return airoha_eth_xpon_start(dev);
+ 
+@@ -2134,9 +2165,24 @@
+ 
+ 			netdev = netdev_from_priv(dev);
+ 			for (j = 0; j < netdev->num_tx_queues; j++) {
+-				if (airoha_qdma_get_txq(qdma, j) != qid)
++				bool xpon_dev = dev->flags &
++						AIROHA_PRIV_F_XPON_MANAGED;
++
++				/*
++				 * On xPON-managed GDM2, classifier-selected
++				 * QDMA rings (e.g. q_tx[0]) can receive frames
++				 * from any Linux TX subqueue (e.g. tx-7). Wake
++				 * all stopped subqueues on that netdev to avoid
++				 * stranding a stopped subqueue.
++				 */
++				if (!xpon_dev &&
++				    airoha_qdma_get_txq(qdma, j) != qid)
+ 					continue;
+ 
++				if (xpon_dev &&
++				    __netif_subqueue_stopped(netdev, j))
++					atomic64_inc(&dev->xpon_dp_stats.tx_queue_wake);
++
+ 				netif_wake_subqueue(netdev, j);
+ 			}
+ 		}
+@@ -2158,12 +2204,15 @@
+ 	e->dma_addr = 0;
+ 	e->dma_len = 0;
+ 	e->dma_map_page = false;
++	e->skip_bql = false;
+ }
+ 
+ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ {
++	struct airoha_gdm_dev *xpon_batch_dev = NULL;
+ 	struct airoha_tx_irq_queue *irq_q;
+ 	int id, done = 0, irq_queued;
++	u64 xpon_batch_pkts = 0;
+ 	struct airoha_qdma *qdma;
+ 	struct airoha_eth *eth;
+ 	u32 status, head;
+@@ -2184,6 +2233,7 @@
+ 		struct airoha_queue *q;
+ 		u32 qid, val, index, desc_ctrl;
+ 		struct sk_buff *skb;
++		bool skip_bql;
+ 		int retry;
+ 
+ 		/*
+@@ -2239,6 +2289,7 @@
+ 		}
+ 
+ 		skb = e->skb;
++		skip_bql = e->skip_bql;
+ 		airoha_qdma_unmap_tx_entry(eth, e);
+ 		e->skb = NULL;
+ 		list_add_tail(&e->list, &q->tx_list);
+@@ -2261,9 +2312,15 @@
+ 					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_drop);
+ 				else
+ 					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_done);
++				if (gdev->flags & AIROHA_PRIV_F_XPON_MANAGED) {
++					xpon_batch_dev = gdev;
++					xpon_batch_pkts++;
++				}
++			}
++			if (!skip_bql) {
++				txq = skb_get_tx_queue(skb->dev, skb);
++				netdev_tx_completed_queue(txq, 1, skb->len);
+ 			}
+-			txq = skb_get_tx_queue(skb->dev, skb);
+-			netdev_tx_completed_queue(txq, 1, skb->len);
+ 			dev_kfree_skb_any(skb);
+ 		}
+ 
+@@ -2301,6 +2358,14 @@
+ 				IRQ_CLEAR_LEN_MASK, (done & 0x7f));
+ 	}
+ 
++	if (xpon_batch_dev && xpon_batch_pkts) {
++		atomic64_inc(&xpon_batch_dev->xpon_dp_stats.tx_completion_batches);
++		atomic64_add(xpon_batch_pkts,
++			     &xpon_batch_dev->xpon_dp_stats.tx_completion_packets);
++		airoha_atomic64_max(&xpon_batch_dev->xpon_dp_stats.tx_completion_max_batch,
++				    xpon_batch_pkts);
++	}
++
+ 	if (done < budget && napi_complete(napi))
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
+ 				       TX_DONE_INT_MASK(id));
+@@ -3325,8 +3390,10 @@
+ 		dev->phylink_started = true;
+ 	}
+ 
+-	if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++	if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED) {
+ 		netif_carrier_off(netdev);
++		airoha_eth_init_xpon_bql(netdev, true);
++	}
+ 
+ 	netif_tx_start_all_queues(netdev);
+ 	err = airoha_set_vip_for_gdm_port(dev, true);
+@@ -4048,10 +4115,17 @@
+ 	u8 fport;
+ 
+ 	rcu_read_lock();
+-	if (xpon_oam)
++	if (xpon_oam) {
+ 		atomic64_inc(&dev->xpon_dp_stats.tx_oam);
+-	else if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++	} else if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED) {
+ 		atomic64_inc(&dev->xpon_dp_stats.tx_enter);
++		if (skb_is_nonlinear(skb))
++			atomic64_inc(&dev->xpon_dp_stats.tx_skb_nonlinear);
++		if (skb_is_gso(skb))
++			atomic64_inc(&dev->xpon_dp_stats.tx_gso);
++		if (skb->ip_summed == CHECKSUM_PARTIAL)
++			atomic64_inc(&dev->xpon_dp_stats.tx_checksum_partial);
++	}
+ 
+ 	if (unlikely(READ_ONCE(dev->xpon_tx_stopped))) {
+ 		if (!xpon_oam)
+@@ -4139,10 +4213,13 @@
+ 
+ 	if (q->queued + nr_frags >= q->ndesc) {
+ 		/* not enough space in the queue */
+-		if (!xpon_oam)
++		if (!xpon_oam) {
+ 			atomic64_inc(&dev->xpon_dp_stats.tx_busy);
+-		netif_tx_stop_queue(txq);
+-		q->txq_stopped = true;
++			if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++				atomic64_inc(&dev->xpon_dp_stats.tx_queue_stop);
++			netif_tx_stop_queue(txq);
++			q->txq_stopped = true;
++		}
+ 		spin_unlock_bh(&q->lock);
+ 		rcu_read_unlock();
+ 
+@@ -4178,6 +4255,7 @@
+ 
+ 		list_move_tail(&e->list, &tx_list);
+ 		e->skb = i == nr_frags - 1 ? skb : NULL;
++		e->skip_bql = (i == nr_frags - 1) && xpon_oam;
+ 		e->dma_addr = addr;
+ 		e->dma_len = len;
+ 		e->dma_map_page = map_page;
+@@ -4203,18 +4281,33 @@
+ 		i++;
+ 	}
+ 	q->queued += i;
++	if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++		airoha_atomic64_max(&dev->xpon_dp_stats.tx_ring_high_watermark,
++				    q->queued);
+ 
+ 	skb_tx_timestamp(skb);
+-	netdev_tx_sent_queue(txq, skb->len);
+-	if (q->ndesc - q->queued < q->free_thr) {
+-		netif_tx_stop_queue(txq);
+-		q->txq_stopped = true;
++	if (!xpon_oam) {
++		netdev_tx_sent_queue(txq, skb->len);
++		if ((dev->flags & AIROHA_PRIV_F_XPON_MANAGED) &&
++		    test_bit(__QUEUE_STATE_STACK_XOFF, &txq->state))
++			atomic64_inc(&dev->xpon_dp_stats.tx_bql_stop);
++		if (q->ndesc - q->queued < q->free_thr) {
++			if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++				atomic64_inc(&dev->xpon_dp_stats.tx_queue_stop);
++			netif_tx_stop_queue(txq);
++			q->txq_stopped = true;
++		}
+ 	}
+ 
+-	if (netif_xmit_stopped(txq) || !netdev_xmit_more())
++	if (xpon_oam || netif_xmit_stopped(txq) || !netdev_xmit_more()) {
++		/* Ensure descriptor writes are visible before ringing doorbell. */
++		dma_wmb();
+ 		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
+ 				TX_RING_CPU_IDX_MASK,
+ 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
++		if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++			atomic64_inc(&dev->xpon_dp_stats.tx_doorbell_writes);
++	}
+ 
+ 	if (!xpon_oam && (dev->flags & AIROHA_PRIV_F_XPON_MANAGED))
+ 		atomic64_inc(&dev->xpon_dp_stats.tx_qdma_enq);
+@@ -5351,6 +5444,17 @@
+ 	"qdma_cngst_queue_thr",
+ 	"qdma_pse_buf_cfg",
+ 	"qdma_pse_buf_cfg1",
++	"xpon_tx_queue_stop",
++	"xpon_tx_queue_wake",
++	"xpon_tx_bql_stop",
++	"xpon_tx_completion_batches",
++	"xpon_tx_completion_packets",
++	"xpon_tx_completion_max_batch",
++	"xpon_tx_ring_high_watermark",
++	"xpon_tx_doorbell_writes",
++	"xpon_tx_skb_nonlinear",
++	"xpon_tx_gso",
++	"xpon_tx_checksum_partial",
+ };
+ 
+ static int airoha_ethtool_get_sset_count(struct net_device *netdev, int sset)
+@@ -5437,6 +5541,18 @@
+ 		data[37] = 0;
+ 	}
+ 	rcu_read_unlock();
++
++	data[38] = atomic64_read(&dev->xpon_dp_stats.tx_queue_stop);
++	data[39] = atomic64_read(&dev->xpon_dp_stats.tx_queue_wake);
++	data[40] = atomic64_read(&dev->xpon_dp_stats.tx_bql_stop);
++	data[41] = atomic64_read(&dev->xpon_dp_stats.tx_completion_batches);
++	data[42] = atomic64_read(&dev->xpon_dp_stats.tx_completion_packets);
++	data[43] = atomic64_read(&dev->xpon_dp_stats.tx_completion_max_batch);
++	data[44] = atomic64_read(&dev->xpon_dp_stats.tx_ring_high_watermark);
++	data[45] = atomic64_read(&dev->xpon_dp_stats.tx_doorbell_writes);
++	data[46] = atomic64_read(&dev->xpon_dp_stats.tx_skb_nonlinear);
++	data[47] = atomic64_read(&dev->xpon_dp_stats.tx_gso);
++	data[48] = atomic64_read(&dev->xpon_dp_stats.tx_checksum_partial);
+ }
+ 
+ static const struct ethtool_ops airoha_ethtool_ops = {
