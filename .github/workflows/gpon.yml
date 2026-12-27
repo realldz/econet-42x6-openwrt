@@ -66,3 +66,11 @@ jobs:
             ${{ env.SIM_DIR }}/build.log
           if-no-files-found: ignore
           retention-days: 90
+
+  # The complete RAM image from a clean tree, about 2.5 hours. Nothing is published.
+  image:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/build.yml
+    with:
+      variant: full
+      images: initramfs
