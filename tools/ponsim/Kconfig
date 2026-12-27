@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config PONSIM
+	bool "Simulated EN7523 xPON hardware and OLT for KUnit"
+	depends on UML && KUNIT=y && OF && XPON_OMCI=y && !NET_AIROHA
+	depends on UML_IOMEM_EMULATION && MFD_SYSCON && GPIOLIB
+	depends on RESET_CONTROLLER && NVMEM && GENERIC_PHY && I2C
+	depends on AIROHA_LDDLA_PHY=y && EN7571_PHY
+	depends on OPTICAL_FRONTEND=y && XPON_OAM=y && IRQ_DOMAIN && OF_IRQ
+	help
+	  Runs the unmodified xPON MAC, PLOAM, OMCI and PHY drivers against
+	  registers kept in memory and a small OLT.

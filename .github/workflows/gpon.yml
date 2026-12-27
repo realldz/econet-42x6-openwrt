@@ -1,0 +1,68 @@
+name: gpon
+
+# The xPON series applies, and the GPON drivers pass their tests on simulated
+# hardware (tools/ponsim, User-Mode Linux with lockdep, KASAN and UBSAN).
+# This says nothing about silicon: see docs/research/EVIDENCE.md.
+
+on:
+  push:
+    branches: ['research/**']
+  pull_request:
+    paths: ['openwrt/pon/**', 'tools/ponsim/**', '.github/workflows/gpon.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: gpon-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      OWRT_DIR: ${{ github.workspace }}/owrt-gpon
+      SIM_DIR: ${{ github.workspace }}/ponsim-out
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq device-tree-compiler bc flex bison libelf-dev gawk
+
+      - name: Fetch OpenWrt at the pinned revision
+        run: |
+          set -e
+          . scripts/pin.env
+          git clone -q --filter=blob:none "$OPENWRT_REPO" "$OWRT_DIR"
+          git -C "$OWRT_DIR" checkout -q "$OPENWRT_COMMIT"
+
+      - name: The kernel series applies with the xPON part
+        run: |
+          set -e
+          BUILD_TARGET=target/linux/prepare \
+            scripts/build-firmware.sh "$OWRT_DIR" --variant full --with-pon \
+              --no-packages --no-feeds -j "$(nproc)"
+
+      - name: The drivers on simulated hardware
+        run: |
+          set -eo pipefail      # a failed test must not hide behind tee
+          k=$(ls -d "$OWRT_DIR"/build_dir/target-*/linux-airoha_en7523/linux-6.*/ | head -1)
+          mkdir -p "$SIM_DIR"
+          T=600 tools/ponsim/run.sh "$k" "$SIM_DIR" | tee "$SIM_DIR/result.txt"
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponsim-logs
+          path: |
+            ${{ env.SIM_DIR }}/result.txt
+            ${{ env.SIM_DIR }}/logs/**
+            ${{ env.SIM_DIR }}/build.log
+          if-no-files-found: ignore
+          retention-days: 90
