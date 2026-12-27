@@ -1,0 +1,61 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] phy/net: airoha: silence M13/M7 dmesg flood and log PHY wait diagnostics
+
+- Silence M13-a/b/c/d (~15 lines/s) and M7-m telemetry spam.
+- Emit ratelimited 'xPON PHY wait:' line in ready_work with sta1, state, int,
+  pma_int, ctrl0, serdes0, ncpo_tx while PHY_READY == 0.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -317,12 +317,8 @@
+ 		return 0;
+ 	}
+ 
+-	pr_info("M13-a: before reading ready\n");
+ 	*ready = airoha_xpon_phy_ready(priv);
+-	pr_info("M13-b: ready=%u\n", *ready);
+-	pr_info("M13-c: before reading los\n");
+ 	*los = airoha_xpon_phy_los(priv);
+-	pr_info("M13-d: los=%u\n", *los);
+ 
+ 	return 0;
+ }
+@@ -1290,7 +1286,24 @@
+ 	if (!READ_ONCE(priv->powered))
+ 		return;
+ 
+-	state = airoha_xpon_phy_state(priv);
++	{
++		u32 sta1 = airoha_xpon_phy_read(priv, XPON_PHYSTA1);
++
++		state = FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1);
++		if (state != XPON_PHYSTA1_READY)
++			dev_info_ratelimited(priv->dev,
++				"xPON PHY wait: state=%u sta1=%#010x int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x ncpo=%#010x\n",
++				state, sta1,
++				airoha_xpon_phy_read(priv, XPON_INT_STATUS),
++				priv->soc->has_integrated_pma ?
++					airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS) : 0,
++				priv->soc->has_integrated_pma ?
++					airoha_xpon_phy_read(priv, XPON_PMA_CTRL0) : 0,
++				priv->soc->has_integrated_pma ?
++					airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0,
++				priv->soc->has_integrated_pma ?
++					airoha_xpon_phy_read(priv, XPON_PMA_NCPO_TX) : 0);
++	}
+ 	if (state == XPON_PHYSTA1_READY) {
+ 		if (!priv->ready_reported)
+ 			airoha_xpon_phy_complete_ready(priv);
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -2253,7 +2253,7 @@
+ 	bool downstream_fec, upstream_fec;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_get_telemetry\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_get_telemetry\n");
+ 	if (!telemetry)
+ 		return -EINVAL;
+ 

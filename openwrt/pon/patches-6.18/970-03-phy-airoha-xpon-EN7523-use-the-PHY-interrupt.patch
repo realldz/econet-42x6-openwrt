@@ -1,0 +1,682 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:10:33 +0700
+Subject: [PATCH] phy: airoha: xpon: EN7523: use the PHY interrupt
+
+The driver polled for a lock every five seconds, so a fibre that came back
+could wait that long, and the MAC learned of a loss only by polling.
+
+Take the optional interrupt of the block for loss of signal, loss of frame,
+illegal signal and ready. The ready work now runs at once on a change and
+restarts the receiver 50 ms after a loss. The MAC can register a handler
+that is told about link changes. If the line does not stop, the interrupt
+is masked until the next poll.
+
+A board with programmed oscillators reports its link up only after the TDC
+has settled, because settling restarts the clocks behind it.
+
+The PHY can also watch for light outside the bursts. en7523_rogue_ns turns
+this on; the transmitter then stays off until the driver is loaded again.
+It is off by default because the right length depends on the board.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 420 +++++++++++++++++++++++----
+ include/linux/phy/phy-airoha-xpon.h  |  16 +
+ 2 files changed, 378 insertions(+), 58 deletions(-)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 478cd24..18c6fad 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -11,6 +11,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
+ #include <linux/iopoll.h>
+ #include <linux/math.h>
+ #include <linux/mfd/syscon.h>
+@@ -91,6 +92,12 @@
+ #define XPON_INT_ENABLE			0x05f0
+ #define XPON_INT_STATUS_CLR		0x05f4
+ #define XPON_INT_STATUS			0x05f8
++#define XPON_INT_LOS			BIT(0)
++#define XPON_INT_LOF			BIT(1)
++#define XPON_INT_READY			BIT(5)
++#define XPON_INT_ILLEGAL		BIT(6)
++#define XPON_INT_LOST			(XPON_INT_LOS | XPON_INT_LOF | \
++					 XPON_INT_ILLEGAL)
+ #define EN7528_XPON_REG_580		0x0580
+ 
+ #define XPON_ANALOG_CTRL3		0x300c
+@@ -128,6 +135,11 @@
+ #define XPON_PMA_INT_STATUS		0x4800
+ #define XPON_PMA_INT_ENABLE		0x4804
+ #define XPON_PMA_INT_STATUS_CLR		0x4808
++#define XPON_PMA_INT_ROGUE		BIT(7)
++#define XPON_PMA_ROGUE_CTRL		0x480c
++#define XPON_PMA_ROGUE_ENABLE		BIT(12)
++#define XPON_PMA_ROGUE_LENGTH		0x4810
++#define XPON_PMA_ROGUE_LENGTH_MASK	GENMASK(15, 0)
+ 
+ #define XPON_PHYSET1_TX_LOCK_REF	BIT(24)
+ #define XPON_PHYFWREADY_READY		BIT(0)
+@@ -188,6 +200,11 @@
+ #define XPON_TDCSET2_EN7571		0x0000002d
+ #define XPON_GPON_DELIMITER_DEFAULT	0xaaab5983
+ #define XPON_READY_RECOVERY_MS		5000
++/* Boards with programmed oscillators: look more often, recover sooner. */
++#define XPON_READY_POLL_MS		1000
++#define XPON_LOST_RECOVERY_MS		50
++/* More interrupts than this in a second: mask them until the next poll. */
++#define XPON_IRQ_LIMIT			200
+ 
+ #define XPON_PMA_TDC_CODE		GENMASK(3, 0)
+ #define XPON_PMA_TDC_CODE_GOOD		11
+@@ -215,6 +232,12 @@ struct airoha_xpon_phy_soc_data {
+ 	int (*configure)(struct airoha_xpon_phy *priv);
+ };
+ 
++/* Bits of airoha_xpon_phy.flags */
++enum {
++	/* The interrupt saw the link go; the ready work has to redo its part. */
++	XPON_PHY_LINK_LOST,
++};
++
+ struct airoha_xpon_phy {
+ 	struct device *dev;
+ 	const struct airoha_xpon_phy_soc_data *soc;
+@@ -237,6 +260,25 @@ struct airoha_xpon_phy {
+ 	bool xtal_25m;
+ 	bool was_ready;
+ 	unsigned int recovery_failures;
++	unsigned long next_recovery;
++	u32 last_sta1;
++	unsigned long last_report;
++	bool ready_dumped;
++
++	/* Optional interrupt; without it the ready work polls. */
++	int irq;
++	bool irq_on;
++	bool irq_held;
++	unsigned int irq_count;
++	unsigned long irq_window;
++	unsigned long flags;
++	/* Light outside a burst: the transmitter stays off until a reload. */
++	bool rogue;
++
++	/* Protects the event handler against its removal. */
++	spinlock_t event_lock;
++	airoha_xpon_phy_event_fn event_fn;
++	void *event_data;
+ 
+ 	/* Serializes PHY lifecycle transitions against runtime-gated 0x0408 MMIO. */
+ 	struct mutex lifecycle_lock;
+@@ -294,6 +336,16 @@ module_param(en7523_pma_ncpo, int, 0600);
+ MODULE_PARM_DESC(en7523_pma_ncpo,
+ 		 "EN7523 PMA oscillators: -1 as in the device tree (default), 0 keep reset values, 1 program for the crystal");
+ 
++/*
++ * The PHY can watch for light outside the bursts of the MAC. A board needs the
++ * length of the longest gap its transmitter shows in normal operation before
++ * this can be used, so it is off by default, as in the vendor firmware.
++ */
++static uint en7523_rogue_ns;
++module_param(en7523_rogue_ns, uint, 0400);
++MODULE_PARM_DESC(en7523_rogue_ns,
++		 "EN7523: switch the transmitter off when it emits for longer than this outside a burst, in ns (default 0: off, at most 262140)");
++
+ static bool airoha_xpon_phy_fw_ready(struct airoha_xpon_phy *priv);
+ 
+ struct airoha_xpon_phy_scu_diag {
+@@ -533,6 +585,67 @@ static bool airoha_xpon_phy_los(struct airoha_xpon_phy *priv)
+ 		XPON_TRANS_STATUS_LOS;
+ }
+ 
++/*
++ * With programmed oscillators the link counts once the ready work has settled
++ * the TDC and restarted the clocking behind it: that disturbs the MAC, so the
++ * MAC must not start on the bare status bit.
++ */
++static bool airoha_xpon_phy_usable(struct airoha_xpon_phy *priv)
++{
++	if (!airoha_xpon_phy_ready(priv))
++		return false;
++	if (!priv->pma_ncpo)
++		return true;
++
++	/* Pairs with clear_bit_unlock() in the ready work. */
++	return !test_bit_acquire(XPON_PHY_LINK_LOST, &priv->flags) &&
++		READ_ONCE(priv->ready_reported);
++}
++
++static void airoha_xpon_phy_notify(struct airoha_xpon_phy *priv,
++				   enum airoha_xpon_phy_event event)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->event_lock, flags);
++	if (priv->event_fn)
++		priv->event_fn(priv->event_data, event);
++	spin_unlock_irqrestore(&priv->event_lock, flags);
++}
++
++/**
++ * airoha_xpon_phy_set_event_handler() - ask to be told about link changes
++ * @phy: the xPON PHY
++ * @fn: handler, or NULL to remove it; called with a spinlock held, possibly
++ *	from a hard interrupt
++ * @data: first argument of @fn
++ *
++ * Events are hints to look at airoha_xpon_phy_get_link_state() at once. A PHY
++ * without an interrupt sends them late or not at all, so the caller still has
++ * to poll. When this returns, the previous handler is no longer running.
++ */
++int airoha_xpon_phy_set_event_handler(struct phy *phy,
++				      airoha_xpon_phy_event_fn fn, void *data)
++{
++	struct airoha_xpon_phy *priv;
++	unsigned long flags;
++
++	if (!phy)
++		return -EINVAL;
++
++	priv = phy_get_drvdata(phy);
++	if (!priv)
++		return -ENODEV;
++
++	spin_lock_irqsave(&priv->event_lock, flags);
++	priv->event_fn = fn;
++	priv->event_data = data;
++	spin_unlock_irqrestore(&priv->event_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_event_handler);
++
+ int airoha_xpon_phy_get_link_state(struct phy *phy, bool *ready, bool *los)
+ {
+ 	struct airoha_xpon_phy *priv;
+@@ -550,8 +663,11 @@ int airoha_xpon_phy_get_link_state(struct phy *phy, bool *ready, bool *los)
+ 		return 0;
+ 	}
+ 
+-	*ready = airoha_xpon_phy_ready(priv);
+-	*los = airoha_xpon_phy_los(priv);
++	*ready = airoha_xpon_phy_usable(priv);
++	if (priv->soc->no_fec_status_reg)
++		*los = !*ready;
++	else
++		*los = airoha_xpon_phy_los(priv);
+ 
+ 	return 0;
+ }
+@@ -1010,7 +1126,18 @@ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable)
+ 	if (!priv)
+ 		return -ENODEV;
+ 
++	if (enable && READ_ONCE(priv->rogue)) {
++		dev_err_ratelimited(priv->dev,
++				    "transmitter stays off: it sent light outside a burst\n");
++		return -EACCES;
++	}
++
+ 	airoha_xpon_phy_set_tx_gpio(priv, enable);
++	/* The interrupt may have found it out in the meantime. */
++	if (enable && READ_ONCE(priv->rogue)) {
++		airoha_xpon_phy_set_tx_gpio(priv, false);
++		return -EACCES;
++	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_tx_enable);
+@@ -1025,12 +1152,111 @@ airoha_xpon_phy_set_vcc_enabled(struct airoha_xpon_phy *priv, bool enable)
+ 	gpiod_set_value_cansleep(priv->vcc_disable_gpio, !enable);
+ }
+ 
++/* The interrupt handler must not touch a PHY that is stopped or in reset. */
++static void airoha_xpon_phy_irq_stop_locked(struct airoha_xpon_phy *priv)
++{
++	if (!priv->irq_on)
++		return;
++
++	disable_irq(priv->irq);
++	priv->irq_on = false;
++	/* The handler may have switched the line off itself. */
++	if (priv->irq_held) {
++		priv->irq_held = false;
++		enable_irq(priv->irq);
++	}
++}
++
++static void airoha_xpon_phy_irq_start_locked(struct airoha_xpon_phy *priv)
++{
++	u32 pma = 0;
++
++	if (priv->irq <= 0 || priv->irq_on)
++		return;
++
++	if (en7523_rogue_ns && !priv->rogue) {
++		airoha_xpon_phy_rmw(priv, XPON_PMA_ROGUE_LENGTH,
++				    XPON_PMA_ROGUE_LENGTH_MASK,
++				    min(en7523_rogue_ns / 4,
++					XPON_PMA_ROGUE_LENGTH_MASK));
++		airoha_xpon_phy_rmw(priv, XPON_PMA_ROGUE_CTRL,
++				    XPON_PMA_ROGUE_ENABLE,
++				    XPON_PMA_ROGUE_ENABLE);
++		pma = XPON_PMA_INT_ROGUE;
++	}
++
++	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, 0xff);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_STATUS_CLR, 0xfe);
++	airoha_xpon_phy_write(priv, XPON_INT_ENABLE,
++			      XPON_INT_LOST | XPON_INT_READY);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_ENABLE, pma);
++
++	priv->irq_count = 0;
++	priv->irq_window = jiffies;
++	priv->irq_on = true;
++	enable_irq(priv->irq);
++}
++
++static irqreturn_t airoha_xpon_phy_isr(int irq, void *data)
++{
++	struct airoha_xpon_phy *priv = data;
++	u32 status, pma;
++
++	status = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
++	pma = airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS);
++	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, status);
++	airoha_xpon_phy_write(priv, XPON_PMA_INT_STATUS_CLR, pma);
++
++	if (time_after(jiffies, priv->irq_window + HZ)) {
++		priv->irq_window = jiffies;
++		priv->irq_count = 0;
++	}
++	if (++priv->irq_count > XPON_IRQ_LIMIT) {
++		/* A stuck source or a very bad line: poll for a while. */
++		disable_irq_nosync(priv->irq);
++		WRITE_ONCE(priv->irq_held, true);
++		dev_warn_ratelimited(priv->dev,
++				     "too many xPON PHY interrupts (status %#x/%#x), polling\n",
++				     status, pma);
++	}
++
++	if ((pma & XPON_PMA_INT_ROGUE) && en7523_rogue_ns &&
++	    !READ_ONCE(priv->rogue)) {
++		WRITE_ONCE(priv->rogue, true);
++		if (priv->tx_disable_gpio &&
++		    !gpiod_cansleep(priv->tx_disable_gpio))
++			gpiod_set_value(priv->tx_disable_gpio, 1);
++		airoha_xpon_phy_rmw(priv, XPON_PMA_ROGUE_CTRL,
++				    XPON_PMA_ROGUE_ENABLE, 0);
++		dev_crit(priv->dev,
++			 "light outside a burst: transmitter off until the driver is loaded again\n");
++		/* For a GPIO that cannot be set from here. */
++		mod_delayed_work(system_wq, &priv->ready_work, 0);
++		airoha_xpon_phy_notify(priv, AIROHA_XPON_PHY_EVENT_ROGUE);
++	}
++
++	if (status & XPON_INT_LOST) {
++		set_bit(XPON_PHY_LINK_LOST, &priv->flags);
++		mod_delayed_work(system_wq, &priv->ready_work,
++				 msecs_to_jiffies(XPON_LOST_RECOVERY_MS));
++		airoha_xpon_phy_notify(priv, AIROHA_XPON_PHY_EVENT_LINK);
++	}
++	/* Ready together with both loss bits is not a lock. */
++	if ((status & XPON_INT_READY) &&
++	    (status & (XPON_INT_LOS | XPON_INT_ILLEGAL)) !=
++	    (XPON_INT_LOS | XPON_INT_ILLEGAL))
++		mod_delayed_work(system_wq, &priv->ready_work, 0);
++
++	return status || pma ? IRQ_HANDLED : IRQ_NONE;
++}
++
+ static int airoha_xpon_phy_reset_locked(struct airoha_xpon_phy *priv)
+ {
+ 	int ret;
+ 
+ 	WRITE_ONCE(priv->powered, false);
+ 	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
+ 	dev_info(priv->dev, "asserting xPON PHY reset\n");
+ 	ret = reset_control_assert(priv->reset);
+ 	if (ret)
+@@ -1083,6 +1309,7 @@ static int airoha_xpon_phy_exit(struct phy *phy)
+ 	priv->ready_reported = false;
+ 	priv->initialized = false;
+ 	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
+ 	mutex_unlock(&priv->lifecycle_lock);
+ 
+ 	/* Cancel delayed work outside lifecycle_lock to prevent AB-BA deadlock. */
+@@ -1159,17 +1386,11 @@ econet_xpon_phy_counter_init(struct airoha_xpon_phy *priv)
+ 				      ECONET_XPON_COUNTER_ENABLE_MASK);
+ }
+ 
+-/*
+- * Start the counters, drop events of the bring-up and tell the hardware that it
+- * is complete.
+- */
++/* Drop events of the bring-up, then tell the hardware that it is complete. */
+ static void airoha_xpon_phy_pma_done(struct airoha_xpon_phy *priv)
+ {
+ 	u32 val;
+ 
+-	econet_xpon_phy_counter_init(priv);
+-	econet_xpon_phy_counter_clear(priv, ECONET_XPON_COUNTER_CLEAR_GPON_TX);
+-
+ 	val = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
+ 	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, val);
+ 	val = airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS);
+@@ -1433,6 +1654,9 @@ airoha_en7523_xpon_phy_configure_pma_ncpo(struct airoha_xpon_phy *priv)
+ 	airoha_xpon_phy_write(priv, XPON_SETTING, XPON_SETTING_EN7571);
+ 
+ 	airoha_en7523_xpon_phy_kband(priv);
++	econet_xpon_phy_counter_init(priv);
++	econet_xpon_phy_counter_clear(priv, ECONET_XPON_COUNTER_CLEAR_GPON_TX);
++
+ 	airoha_xpon_phy_pma_done(priv);
+ 
+ 	return 0;
+@@ -1803,8 +2027,57 @@ static void airoha_xpon_phy_complete_ready_locked(struct airoha_xpon_phy *priv)
+ 		mdelay(1);
+ 	}
+ 
+-	priv->ready_reported = true;
+-	airoha_xpon_phy_dump_locked(priv, "xPON PHY ready");
++	WRITE_ONCE(priv->ready_reported, true);
++	/* The registers once; a bad line may come and go many times a second. */
++	if (!priv->ready_dumped)
++		airoha_xpon_phy_dump_locked(priv, "xPON PHY ready");
++	else
++		dev_info_ratelimited(priv->dev, "xPON PHY ready\n");
++	priv->ready_dumped = true;
++}
++
++/* One line per change and one a minute: a fibre can stay out for days. */
++static void airoha_xpon_phy_report_wait_locked(struct airoha_xpon_phy *priv,
++					       u32 sta1)
++{
++	bool pma = priv->soc->has_integrated_pma;
++
++	if (sta1 == priv->last_sta1 &&
++	    time_before(jiffies, priv->last_report + 60 * HZ))
++		return;
++	priv->last_sta1 = sta1;
++	priv->last_report = jiffies;
++
++	dev_info(priv->dev,
++		 "xPON PHY wait: state=%lu sta1=%#010x fw=%u int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x\n",
++		 FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1), sta1,
++		 airoha_xpon_phy_fw_ready(priv),
++		 airoha_xpon_phy_read(priv, XPON_INT_STATUS),
++		 pma ? airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS) : 0,
++		 pma ? airoha_xpon_phy_read(priv, XPON_PMA_CTRL0) : 0,
++		 pma ? airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0);
++}
++
++/* The receiver does not lock although there may be light: restart it. */
++static void airoha_xpon_phy_recover_locked(struct airoha_xpon_phy *priv)
++{
++	u32 val;
++
++	val = airoha_xpon_phy_read(priv, XPON_PHYSET3);
++	airoha_xpon_phy_write(priv, XPON_PHYSET3,
++			      val | XPON_PHYSET3_PLL_RST |
++			       XPON_PHYSET3_COUNTER_RST);
++	mdelay(1);
++	airoha_xpon_phy_write(priv, XPON_PHYSET3, val);
++	dev_dbg(priv->dev, "reset RX PLL while LOS=0 and PHY_READY=0\n");
++
++	/* The band may be wrong: search it again. */
++	if (priv->pma_ncpo &&
++	    (!priv->was_ready ||
++	     ++priv->recovery_failures >= XPON_KBAND_AFTER_FAILURES)) {
++		priv->recovery_failures = 0;
++		airoha_en7523_xpon_phy_kband(priv);
++	}
+ }
+ 
+ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+@@ -1812,8 +2085,9 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+ 	struct airoha_xpon_phy *priv =
+ 		container_of(to_delayed_work(work),
+ 			     struct airoha_xpon_phy, ready_work);
+-	u32 state, val;
+-	bool rearm;
++	unsigned long delay = msecs_to_jiffies(XPON_READY_RECOVERY_MS);
++	bool was_reported, changed = false;
++	u32 sta1, state;
+ 
+ 	mutex_lock(&priv->lifecycle_lock);
+ 	if (!READ_ONCE(priv->powered)) {
+@@ -1821,31 +2095,40 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+ 		return;
+ 	}
+ 
+-	{
+-		u32 sta1 = airoha_xpon_phy_read(priv, XPON_PHYSTA1);
++	if (priv->irq_on && READ_ONCE(priv->irq_held)) {
++		priv->irq_held = false;
++		priv->irq_count = 0;
++		enable_irq(priv->irq);
++	}
+ 
+-		state = FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1);
+-		if (state != XPON_PHYSTA1_READY)
+-			dev_info_ratelimited(priv->dev,
+-				"xPON PHY wait: state=%u sta1=%#010x fw=%u int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x\n",
+-				state, sta1, airoha_xpon_phy_fw_ready(priv),
+-				airoha_xpon_phy_read(priv, XPON_INT_STATUS),
+-				priv->soc->has_integrated_pma ?
+-					airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS) : 0,
+-				priv->soc->has_integrated_pma ?
+-					airoha_xpon_phy_read(priv, XPON_PMA_CTRL0) : 0,
+-				priv->soc->has_integrated_pma ?
+-					airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0);
++	if (READ_ONCE(priv->rogue))
++		airoha_xpon_phy_set_tx_gpio(priv, false);
++
++	was_reported = priv->ready_reported;
++	if (test_bit(XPON_PHY_LINK_LOST, &priv->flags)) {
++		/* However short the loss was, the receiver starts over. */
++		WRITE_ONCE(priv->ready_reported, false);
++		clear_bit_unlock(XPON_PHY_LINK_LOST, &priv->flags);
+ 	}
++
++	sta1 = airoha_xpon_phy_read(priv, XPON_PHYSTA1);
++	state = FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1);
++
+ 	if (state == XPON_PHYSTA1_READY) {
+-		if (!priv->ready_reported)
++		if (!priv->ready_reported) {
+ 			airoha_xpon_phy_complete_ready_locked(priv);
++			changed = true;
++		}
+ 	} else {
+-		if (priv->ready_reported) {
+-			priv->ready_reported = false;
+-			dev_info(priv->dev,
+-				 "xPON PHY lost synchronization: state=%u los=%u\n",
+-				 state, airoha_xpon_phy_los(priv));
++		airoha_xpon_phy_report_wait_locked(priv, sta1);
++		if (was_reported) {
++			WRITE_ONCE(priv->ready_reported, false);
++			changed = true;
++			priv->next_recovery = jiffies +
++				msecs_to_jiffies(XPON_LOST_RECOVERY_MS);
++			dev_info_ratelimited(priv->dev,
++					     "xPON PHY lost synchronization: state=%u los=%u\n",
++					     state, airoha_xpon_phy_los(priv));
+ 		}
+ 
+ 		/*
+@@ -1855,33 +2138,28 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+ 		 */
+ 		if (state == XPON_PHYSTA1_SYNCING &&
+ 		    (priv->soc->no_fec_status_reg ||
+-		     !airoha_xpon_phy_los(priv))) {
+-			val = airoha_xpon_phy_read(priv, XPON_PHYSET3);
+-			airoha_xpon_phy_write(priv, XPON_PHYSET3,
+-					      val | XPON_PHYSET3_PLL_RST |
+-					       XPON_PHYSET3_COUNTER_RST);
+-			mdelay(1);
+-			airoha_xpon_phy_write(priv, XPON_PHYSET3, val);
+-			dev_dbg(priv->dev,
+-				"reset RX PLL while LOS=0 and PHY_READY=0\n");
+-
+-			/* The band may be wrong: search it again. */
+-			if (priv->pma_ncpo &&
+-			    (!priv->was_ready ||
+-			     ++priv->recovery_failures >=
+-			     XPON_KBAND_AFTER_FAILURES)) {
+-				priv->recovery_failures = 0;
+-				airoha_en7523_xpon_phy_kband(priv);
+-			}
++		     !airoha_xpon_phy_los(priv)) &&
++		    (!priv->pma_ncpo ||
++		     time_after_eq(jiffies, priv->next_recovery))) {
++			airoha_xpon_phy_recover_locked(priv);
++			priv->next_recovery = jiffies + delay;
+ 		}
+ 	}
+ 
+-	rearm = READ_ONCE(priv->powered);
++	if (priv->pma_ncpo) {
++		delay = msecs_to_jiffies(XPON_READY_POLL_MS);
++		if (state != XPON_PHYSTA1_READY &&
++		    time_before(priv->next_recovery, jiffies + delay))
++			delay = max_t(long, 1, priv->next_recovery - jiffies);
++	}
+ 	mutex_unlock(&priv->lifecycle_lock);
+ 
+-	if (rearm)
+-		mod_delayed_work(system_wq, &priv->ready_work,
+-				 msecs_to_jiffies(XPON_READY_RECOVERY_MS));
++	if (changed)
++		airoha_xpon_phy_notify(priv, AIROHA_XPON_PHY_EVENT_LINK);
++
++	/* Does nothing when the interrupt has already asked for a run. */
++	if (READ_ONCE(priv->powered))
++		queue_delayed_work(system_wq, &priv->ready_work, delay);
+ }
+ 
+ static int airoha_xpon_phy_power_on(struct phy *phy)
+@@ -1922,8 +2200,14 @@ static int airoha_xpon_phy_power_on(struct phy *phy)
+ 	 * optical-frontend calibration/safety checks have all passed.
+ 	 */
+ 
+-	WRITE_ONCE(priv->powered, true);
+ 	priv->ready_reported = false;
++	clear_bit(XPON_PHY_LINK_LOST, &priv->flags);
++	priv->last_sta1 = 0;
++	priv->last_report = jiffies;
++	priv->ready_dumped = false;
++	priv->next_recovery = jiffies +
++		msecs_to_jiffies(XPON_READY_RECOVERY_MS);
++	WRITE_ONCE(priv->powered, true);
+ 	airoha_xpon_phy_dump_locked(priv, "xPON PHY configured");
+ 
+ 	state = airoha_xpon_phy_state(priv);
+@@ -1938,14 +2222,17 @@ static int airoha_xpon_phy_power_on(struct phy *phy)
+ 			 "xPON PHY started asynchronously; waiting for PHY_READY (state=%u)\n",
+ 			 state);
+ 	}
++	airoha_xpon_phy_irq_start_locked(priv);
+ 	mutex_unlock(&priv->lifecycle_lock);
+ 
+ 	/*
+ 	 * Absence of light is a link condition, not a power-on failure.
+ 	 * Keep the digital PHY configured and monitor/recover it periodically.
+ 	 */
+-	mod_delayed_work(system_wq, &priv->ready_work,
+-			 msecs_to_jiffies(XPON_READY_RECOVERY_MS));
++	queue_delayed_work(system_wq, &priv->ready_work,
++			   msecs_to_jiffies(priv->pma_ncpo ?
++					    XPON_READY_POLL_MS :
++					    XPON_READY_RECOVERY_MS));
+ 	return 0;
+ 
+ err_power:
+@@ -1968,6 +2255,7 @@ static int airoha_xpon_phy_power_off(struct phy *phy)
+ 	WRITE_ONCE(priv->powered, false);
+ 	priv->ready_reported = false;
+ 	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
+ 	mutex_unlock(&priv->lifecycle_lock);
+ 
+ 	/* Cancel delayed work outside lifecycle_lock to prevent AB-BA deadlock. */
+@@ -2034,6 +2322,7 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 	struct airoha_xpon_phy *priv;
+ 	struct resource *res;
+ 	struct phy *phy;
++	int ret;
+ 
+ 	soc = device_get_match_data(dev);
+ 	if (!soc)
+@@ -2049,6 +2338,7 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 	priv->trans_invert = airoha_xpon_phy_trans_invert(dev);
+ 	mutex_init(&priv->lifecycle_lock);
+ 	spin_lock_init(&priv->counter_lock);
++	spin_lock_init(&priv->event_lock);
+ 	INIT_DELAYED_WORK(&priv->ready_work, airoha_xpon_phy_ready_work);
+ 
+ 	/*
+@@ -2097,6 +2387,19 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(priv->reset),
+ 				     "failed to get xPON PHY reset\n");
+ 
++	if (soc->has_integrated_pma) {
++		priv->irq = platform_get_irq_optional(pdev, 0);
++		if (priv->irq == -EPROBE_DEFER)
++			return priv->irq;
++	}
++	if (priv->irq > 0) {
++		ret = devm_request_irq(dev, priv->irq, airoha_xpon_phy_isr,
++				       IRQF_NO_AUTOEN, dev_name(dev), priv);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to request the PHY interrupt\n");
++	}
++
+ 	phy = devm_phy_create(dev, NULL, &airoha_xpon_phy_ops);
+ 	if (IS_ERR(phy))
+ 		return dev_err_probe(dev, PTR_ERR(phy),
+@@ -2181,6 +2484,7 @@ static void airoha_xpon_phy_shutdown(struct platform_device *pdev)
+ 	priv->initialized = false;
+ 	priv->ready_reported = false;
+ 	priv->ext_preamble_mmio_verified = false;
++	airoha_xpon_phy_irq_stop_locked(priv);
+ 	mutex_unlock(&priv->lifecycle_lock);
+ 
+ 	cancel_delayed_work_sync(&priv->ready_work);
+diff --git a/include/linux/phy/phy-airoha-xpon.h b/include/linux/phy/phy-airoha-xpon.h
+index 6eb6c0b..83a1f60 100644
+--- a/include/linux/phy/phy-airoha-xpon.h
++++ b/include/linux/phy/phy-airoha-xpon.h
+@@ -44,6 +44,22 @@ struct airoha_xpon_phy_gpon_counters {
+ 	u32 fec_seconds;
+ };
+ 
++/**
++ * enum airoha_xpon_phy_event - what an event handler is called for
++ * @AIROHA_XPON_PHY_EVENT_LINK: the link may have changed
++ * @AIROHA_XPON_PHY_EVENT_ROGUE: the transmitter sent light outside a burst and
++ *	is off
++ */
++enum airoha_xpon_phy_event {
++	AIROHA_XPON_PHY_EVENT_LINK,
++	AIROHA_XPON_PHY_EVENT_ROGUE,
++};
++
++typedef void (*airoha_xpon_phy_event_fn)(void *data,
++					 enum airoha_xpon_phy_event event);
++
++int airoha_xpon_phy_set_event_handler(struct phy *phy,
++				      airoha_xpon_phy_event_fn fn, void *data);
+ int airoha_xpon_phy_get_link_state(struct phy *phy, bool *ready, bool *los);
+ int airoha_xpon_phy_get_gpon_counters(struct phy *phy,
+ 				      struct airoha_xpon_phy_gpon_counters *c);

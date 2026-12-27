@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:09:41 +0700
+Subject: [PATCH] phy: airoha: xpon: leave 0x021c alone on EN7523 in the status
+ dump too
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 18c6fad..07a5b57 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -1073,10 +1073,11 @@ static void airoha_xpon_phy_dump_locked(struct airoha_xpon_phy *priv,
+ 
+ 	if (priv->soc->manages_fw_ready)
+ 		dev_info(priv->dev,
+-			 "EN751221 status: fw_ready=%u rx_sync=%#x rx_synced=%u counters=%#010x/%#010x/%#010x/%#010x\n",
++			 "status: fw_ready=%u rx_sync=%#x counters=%#010x/%#010x/%#010x/%#010x\n",
+ 			 airoha_xpon_phy_fw_ready(priv),
++			 /* 0x021c, see airoha_xpon_phy_get_gpon_fec_status() */
++			 priv->soc->no_fec_status_reg ? 0 :
+ 			 airoha_xpon_phy_rx_sync(priv),
+-			 airoha_xpon_phy_rx_sync(priv) == XPON_RX_SYNC_READY,
+ 			 airoha_xpon_phy_read(priv, XPON_RX_COUNTER_ENABLE),
+ 			 airoha_xpon_phy_read(priv, XPON_RX_COUNTER_CTRL),
+ 			 airoha_xpon_phy_read(priv, XPON_RX_COUNTER_CTRL2),

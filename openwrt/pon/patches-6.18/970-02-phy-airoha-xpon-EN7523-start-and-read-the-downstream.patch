@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:10:31 +0700
+Subject: [PATCH] phy: airoha: xpon: EN7523: start and read the downstream
+ counters
+
+The PHY counts GTC frames, losses of frame and FEC codewords. Start the
+counters in the bring-up of boards with programmed oscillators, as their
+vendor firmware does, and add a function that latches and reads them.
+Nothing changes for other boards.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 144 +++++++++++++++++++--------
+ include/linux/phy/phy-airoha-xpon.h  |  22 ++++
+ 2 files changed, 124 insertions(+), 42 deletions(-)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 8646919..478cd24 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -64,9 +64,19 @@
+ #define XPON_RX_FEC_STATUS		0x021c
+ #define XPON_RX_COUNTER_ENABLE		0x0230
+ #define XPON_RX_COUNTER_CTRL		0x0234
+-#define XPON_RX_BIP_COUNTER		0x024c
++#define XPON_RX_FEC_LATCH		BIT(0)
+ #define XPON_RX_BIP_LATCH		BIT(2)
+ #define XPON_RX_BIP_CLEAR		BIT(3)
++#define XPON_RX_FRAME_LATCH		BIT(4)
++#define XPON_RX_FEC_CORR_BYTES		0x0238
++#define XPON_RX_FEC_CORR_CODEWORDS	0x023c
++#define XPON_RX_FEC_UNCORR_CODEWORDS	0x0240
++#define XPON_RX_FEC_CODEWORDS		0x0244
++#define XPON_RX_FEC_SECONDS		0x0248
++#define XPON_RX_BIP_COUNTER		0x024c
++#define XPON_RX_FRAMES_LOW		0x0250
++#define XPON_RX_FRAMES_HIGH		0x0254
++#define XPON_RX_LOF_COUNTER		0x0258
+ #define XPON_RX_COUNTER_CTRL2		0x0298
+ #define XPON_GPON_PREAMBLE		0x0400
+ #define XPON_GPON_DELIMITER_GUARD	0x0404
+@@ -199,6 +209,7 @@ struct airoha_xpon_phy_soc_data {
+ 	bool has_integrated_pma;
+ 	bool manages_fw_ready;
+ 	bool has_gpon_bip;
++	bool has_gpon_counters;
+ 	bool no_ext_preamble_reg;
+ 	bool no_fec_status_reg;
+ 	int (*configure)(struct airoha_xpon_phy *priv);
+@@ -602,6 +613,48 @@ int airoha_xpon_phy_take_gpon_bip(struct phy *phy, u32 *count)
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_take_gpon_bip);
+ 
++/*
++ * Read the downstream frame and FEC counters. They keep counting from the
++ * start of the PHY; the caller works with differences. Safe in atomic context.
++ */
++int airoha_xpon_phy_get_gpon_counters(struct phy *phy,
++				      struct airoha_xpon_phy_gpon_counters *c)
++{
++	struct airoha_xpon_phy *priv;
++	unsigned long flags;
++	int ret;
++
++	if (!c)
++		return -EINVAL;
++
++	ret = airoha_xpon_phy_get_active_gpon(phy, &priv);
++	if (ret)
++		return ret;
++	if (!priv->soc->has_gpon_counters)
++		return -EOPNOTSUPP;
++
++	spin_lock_irqsave(&priv->counter_lock, flags);
++	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_FEC_LATCH);
++	c->fec_corrected_bytes =
++		airoha_xpon_phy_read(priv, XPON_RX_FEC_CORR_BYTES);
++	c->fec_corrected_codewords =
++		airoha_xpon_phy_read(priv, XPON_RX_FEC_CORR_CODEWORDS);
++	c->fec_uncorrectable_codewords =
++		airoha_xpon_phy_read(priv, XPON_RX_FEC_UNCORR_CODEWORDS);
++	c->fec_codewords = airoha_xpon_phy_read(priv, XPON_RX_FEC_CODEWORDS);
++	c->fec_seconds = airoha_xpon_phy_read(priv, XPON_RX_FEC_SECONDS);
++
++	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, XPON_RX_FRAME_LATCH);
++	c->frames = airoha_xpon_phy_read(priv, XPON_RX_FRAMES_HIGH);
++	c->frames <<= 32;
++	c->frames |= airoha_xpon_phy_read(priv, XPON_RX_FRAMES_LOW);
++	c->lof = airoha_xpon_phy_read(priv, XPON_RX_LOF_COUNTER);
++	spin_unlock_irqrestore(&priv->counter_lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_xpon_phy_get_gpon_counters);
++
+ int airoha_xpon_phy_get_gpon_tx_counters(struct phy *phy,
+ 					 u32 *frame_count,
+ 					 u32 *burst_count)
+@@ -1066,11 +1119,57 @@ static int airoha_xpon_phy_set_mode(struct phy *phy, enum phy_mode mode,
+ 	return 0;
+ }
+ 
+-/* Drop events of the bring-up, then tell the hardware that it is complete. */
++static void
++econet_xpon_phy_counter_clear(struct airoha_xpon_phy *priv, u32 mask)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->counter_lock, flags);
++	/*
++	 * EcoNet 1G phy_counter_clear().  The RX counter clear register is a
++	 * command register: the vendor writes one command at a time rather than
++	 * ORing them together.
++	 */
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX0)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(1));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX1)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(3));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX2)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(5));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_GPON_TX)
++		airoha_xpon_phy_rmw(priv, XPON_GPON_TX_COUNTER_CTRL, BIT(2),
++				    BIT(2));
++	if (mask & ECONET_XPON_COUNTER_CLEAR_RX3)
++		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL2, BIT(4));
++	spin_unlock_irqrestore(&priv->counter_lock, flags);
++}
++
++static void
++econet_xpon_phy_counter_init(struct airoha_xpon_phy *priv)
++{
++	u32 val;
++
++	/* Match phy_cnt_enable(1, 1, 1), including its initial clear. */
++	val = airoha_xpon_phy_read(priv, XPON_RX_COUNTER_ENABLE);
++	val &= ~ECONET_XPON_COUNTER_ENABLE_MASK;
++	val |= ECONET_XPON_COUNTER_ENABLE_MASK;
++	udelay(1);
++	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_ENABLE, val);
++	econet_xpon_phy_counter_clear(priv,
++				      ECONET_XPON_COUNTER_ENABLE_MASK);
++}
++
++/*
++ * Start the counters, drop events of the bring-up and tell the hardware that it
++ * is complete.
++ */
+ static void airoha_xpon_phy_pma_done(struct airoha_xpon_phy *priv)
+ {
+ 	u32 val;
+ 
++	econet_xpon_phy_counter_init(priv);
++	econet_xpon_phy_counter_clear(priv, ECONET_XPON_COUNTER_CLEAR_GPON_TX);
++
+ 	val = airoha_xpon_phy_read(priv, XPON_INT_STATUS);
+ 	airoha_xpon_phy_write(priv, XPON_INT_STATUS_CLR, val);
+ 	val = airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS);
+@@ -1448,46 +1547,6 @@ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ 	return ret;
+ }
+ 
+-static void
+-econet_xpon_phy_counter_clear(struct airoha_xpon_phy *priv, u32 mask)
+-{
+-	unsigned long flags;
+-
+-	spin_lock_irqsave(&priv->counter_lock, flags);
+-	/*
+-	 * EcoNet 1G phy_counter_clear().  The RX counter clear register is a
+-	 * command register: the vendor writes one command at a time rather than
+-	 * ORing them together.
+-	 */
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX0)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(1));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX1)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(3));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX2)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL, BIT(5));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_GPON_TX)
+-		airoha_xpon_phy_rmw(priv, XPON_GPON_TX_COUNTER_CTRL, BIT(2),
+-				    BIT(2));
+-	if (mask & ECONET_XPON_COUNTER_CLEAR_RX3)
+-		airoha_xpon_phy_write(priv, XPON_RX_COUNTER_CTRL2, BIT(4));
+-	spin_unlock_irqrestore(&priv->counter_lock, flags);
+-}
+-
+-static void
+-econet_xpon_phy_counter_init(struct airoha_xpon_phy *priv)
+-{
+-	u32 val;
+-
+-	/* Match phy_cnt_enable(1, 1, 1), including its initial clear. */
+-	val = airoha_xpon_phy_read(priv, XPON_RX_COUNTER_ENABLE);
+-	val &= ~ECONET_XPON_COUNTER_ENABLE_MASK;
+-	val |= ECONET_XPON_COUNTER_ENABLE_MASK;
+-	udelay(1);
+-	airoha_xpon_phy_write(priv, XPON_RX_COUNTER_ENABLE, val);
+-	econet_xpon_phy_counter_clear(priv,
+-				      ECONET_XPON_COUNTER_ENABLE_MASK);
+-}
+-
+ static int airoha_en7528_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ {
+ 	u32 mode, val;
+@@ -2069,6 +2128,7 @@ static const struct airoha_xpon_phy_soc_data econet_en751221_xpon_phy_data = {
+ static const struct airoha_xpon_phy_soc_data airoha_en7523_xpon_phy_data = {
+ 	.name = "EN7523",
+ 	.has_gpon_bip = true,
++	.has_gpon_counters = true,
+ 	.min_size = EN7523_XPON_PHY_MIN_SIZE,
+ 	.gpon_bit_delay_reg = XPON_GPON_TX_BIT_DELAY,
+ 	.gpon_bit_delay_mask = XPON_GPON_TX_BIT_DELAY_MASK,
+diff --git a/include/linux/phy/phy-airoha-xpon.h b/include/linux/phy/phy-airoha-xpon.h
+index 6eb01a7..6eb6c0b 100644
+--- a/include/linux/phy/phy-airoha-xpon.h
++++ b/include/linux/phy/phy-airoha-xpon.h
+@@ -24,7 +24,29 @@ enum airoha_xpon_phy_gpon_oper_state {
+ 	AIROHA_XPON_PHY_GPON_OPER_OPERATION = 3,
+ };
+ 
++/**
++ * struct airoha_xpon_phy_gpon_counters - downstream counters since the PHY start
++ * @frames: GTC frames
++ * @lof: losses of frame
++ * @fec_codewords: FEC codewords; stays 0 while the OLT sends without FEC
++ * @fec_corrected_bytes: corrected bytes
++ * @fec_corrected_codewords: codewords with corrected bytes
++ * @fec_uncorrectable_codewords: codewords beyond repair
++ * @fec_seconds: seconds with an uncorrectable codeword
++ */
++struct airoha_xpon_phy_gpon_counters {
++	u64 frames;
++	u32 lof;
++	u32 fec_codewords;
++	u32 fec_corrected_bytes;
++	u32 fec_corrected_codewords;
++	u32 fec_uncorrectable_codewords;
++	u32 fec_seconds;
++};
++
+ int airoha_xpon_phy_get_link_state(struct phy *phy, bool *ready, bool *los);
++int airoha_xpon_phy_get_gpon_counters(struct phy *phy,
++				      struct airoha_xpon_phy_gpon_counters *c);
+ /* EN751221: latch, read and clear the BIP error counter; atomic-safe. */
+ int airoha_xpon_phy_take_gpon_bip(struct phy *phy, u32 *count);
+ int airoha_xpon_phy_get_gpon_tx_counters(struct phy *phy,

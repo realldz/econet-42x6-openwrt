@@ -1,0 +1,275 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] phy/net: airoha: match stock GW040-NS EN7523 PMA init and fix SYNCING recovery
+
+Disassembling stock GW040-NS phy.ko (Mode_Config_7523, pon_phy_scu_reset_init,
+phy_mode_config) against live hardware logs revealed three bugs that kept the
+EN7523 digital xPON PHY stuck at ready=0, los=1 (sta1=0x01080000) despite
+EN7571 receiving -17.6 dBm downstream optical power:
+
+1. Patch 950-09 re-asserted XPON_PMA_CTRL0 BIT(28) (ctrl0=0x70000000), wrote
+   non-stock LCPLL/NCPO registers (0x4128/0x412c/0x4130/0x4134/0x4148/0x4208),
+   and ran airoha_en7523_k_band() leaving 0x4614[6:5] and 0x3010[10] latched.
+   Stock GW040-NS Mode_Config_7523 explicitly clears CTRL0[28] (ctrl0=0x60000000),
+   writes 0x300c=0x00fd0280 and 0x4600=0x11c42012 before 0x4608/0x4530, sets
+   XPON_SERDES_CTRL5[31:16]=0x03f0, and sets XPON_PHYFWREADY BIT(0) at end.
+2. ready_work() gated RX PLL/counter reset on !airoha_xpon_phy_los(priv),
+   which is always false on EN7523 (no_fec_status_reg derives LOS from !ready).
+3. Enable gpon_rearm_tx_on_overhead for EN7523+EN7571 so the optical safety
+   circuit is freshly rearmed when transitioning O2->O3 (protected by R10
+   tx_fault_latched gate).
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -776,21 +776,33 @@
+ static int
+ airoha_xpon_phy_configure_integrated_pma(struct airoha_xpon_phy *priv)
+ {
++	bool is_gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
+ 	u32 val;
++
++	/* Match stock phy_mode_config(): clear FW_READY while reconfiguring. */
++	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY, 0);
+ 
+ 	airoha_xpon_phy_write(priv, XPON_RX_CTRL0, 0x18001722);
+ 	airoha_xpon_phy_rmw(priv, XPON_PHYSET10, XPON_PHYSET10_GPON,
+-			    priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+-			     XPON_PHYSET10_GPON : 0);
++			    is_gpon ? XPON_PHYSET10_GPON : 0);
+ 	udelay(1);
++
++	/*
++	 * Match stock GW040-NS phy.ko :: Mode_Config_7523() for GPON:
++	 * write 0x300c and 0x4600 right before 0x4608/0x4530, and do NOT
++	 * touch non-stock NCPO/LCPLL/K-band registers or re-assert CTRL0[28].
++	 */
++	if (is_gpon) {
++		airoha_xpon_phy_write(priv, XPON_ANALOG_CTRL3, 0x00fd0280);
++		airoha_xpon_phy_write(priv, XPON_FREQ_CTRL0, 0x11c42012);
++	}
+ 
+ 	airoha_xpon_phy_write(priv, XPON_FREQ_CTRL, 0x54101801);
+ 	airoha_xpon_phy_write(priv, XPON_CDR_CTRL, 0x00380013);
+ 	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL0, BIT(0), BIT(0));
+ 	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL19, GENMASK(15, 0),
+-			    priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON ?
+-			     0x0b02 : 0x0502);
+-	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL5, GENMASK(25, 16),
++			    is_gpon ? 0x0b02 : 0x0502);
++	airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL5, GENMASK(31, 16),
+ 			    0x03f00000);
+ 	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL13, BIT(0), BIT(0));
+ 	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL12, BIT(16), BIT(16));
+@@ -847,58 +859,17 @@
+ 	airoha_xpon_phy_write(priv, XPON_INT_ENABLE, 0);
+ 	airoha_xpon_phy_write(priv, XPON_PMA_INT_ENABLE, 0);
+ 
+-	return 0;
+-}
+-
+-static bool airoha_en7523_xtal_is_25m(struct airoha_xpon_phy *priv)
+-{
+-	u32 val = 0;
+-
+-	if (!priv->chip_scu)
+-		return true;
+-
+-	if (regmap_read(priv->chip_scu, EN7523_NP_SCU_XTAL_SEL, &val))
+-		return true;
+-
+-	return !!(val & EN7523_NP_SCU_XTAL_25M);
+-}
+-
+-/*
+- * Stock vGP-42X6V1 phy.ko :: en7523_k_band() LCPLL & RX-CDR K-band calibration.
+- */
+-static void airoha_en7523_k_band(struct airoha_xpon_phy *priv)
+-{
+-	/* TX LCPLL K-band pulse */
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(27), BIT(27));
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL2, BIT(21), 0);
+-	udelay(10);
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL2, BIT(21), BIT(21));
+-	mdelay(1);
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL2, BIT(21), 0);
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(27), 0);
+-
+-	/* RX CDR K-band pulse */
+-	airoha_xpon_phy_rmw(priv, XPON_ANALOG_CTRL4, BIT(10), BIT(10));
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(5), BIT(5));
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL0, BIT(6), BIT(6));
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(26), BIT(26));
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(27), BIT(27));
+-	mdelay(1);
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(27), 0);
+-	airoha_xpon_phy_rmw(priv, XPON_KBAND_CTRL1, BIT(26), 0);
+-
+-	/* Re-enable RX CDR K-band tracking */
+-	airoha_xpon_phy_rmw(priv, XPON_RX_KBAND_CTRL, GENMASK(27, 26), 0);
+-	udelay(10);
+-	airoha_xpon_phy_rmw(priv, XPON_RX_KBAND_CTRL, GENMASK(27, 26),
+-			    GENMASK(27, 26));
++	/* Match stock phy_mode_config(): assert FW_READY after bring-up. */
++	airoha_xpon_phy_rmw(priv, XPON_PHYFWREADY, XPON_PHYFWREADY_READY,
++			    XPON_PHYFWREADY_READY);
++
++	return 0;
+ }
+ 
+ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ {
+ 	bool is_gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
+-	bool xtal_25m = airoha_en7523_xtal_is_25m(priv);
+-	u32 mode, ncpo, val;
++	u32 mode;
+ 	int ret;
+ 
+ 	mode = is_gpon ? EN7523_SCU_WAN_MODE_GPON : EN7523_SCU_WAN_MODE_EPON;
+@@ -918,11 +889,9 @@
+ 				     "failed to select xPON WAN mode\n");
+ 
+ 	/*
+-	 * Match stock phy.ko :: pon_phy_scu_reset_init():
++	 * Match stock GW040-NS phy.ko :: pon_phy_scu_reset_init():
+ 	 *   SET_SCU_RST_ACC_CHK_BMA (0x1fb0092c) &= ~BIT(2)
+ 	 *   SET_GPIO_SSR            (0x1fb00860) &= ~BIT(10)
+-	 * Without clearing these two SCU disable bits, the EN7523 xPON PHY
+-	 * path to the MAC remains gated.
+ 	 */
+ 	ret = regmap_clear_bits(priv->scu, ECONET_SCU_PHY_CTRL1,
+ 				ECONET_SCU_PHY_CTRL1_DIS);
+@@ -938,7 +907,6 @@
+ 
+ 	/*
+ 	 * IOMUX_CTRL_3 (0x218) lives in NP-SCU (0x1fa20000), NOT SCU (0x1fb00000).
+-	 * Only write it when chip_scu is provided (pinctrl-0 also sets bit 0).
+ 	 */
+ 	if (priv->chip_scu) {
+ 		ret = regmap_update_bits(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3,
+@@ -950,64 +918,12 @@
+ 	}
+ 
+ 	/*
+-	 * Match stock phy.ko :: Mode_Config_7523() for GPON:
+-	 * program the EN7523 analog PMA, XTAL-specific LCPLL NCPO frequency
+-	 * word (2.48832 Gbps downstream), and LCPLL trigger pulse.
+-	 */
+-	if (is_gpon) {
+-		airoha_xpon_phy_rmw(priv, XPON_PMA_TDC_CFG, BIT(0), BIT(0));
+-		airoha_xpon_phy_rmw(priv, XPON_PHYSET10, XPON_PHYSET10_GPON,
+-				    XPON_PHYSET10_GPON);
+-		airoha_xpon_phy_write(priv, XPON_ANALOG_CTRL3, 0x00fd0280);
+-		airoha_xpon_phy_write(priv, XPON_FREQ_CTRL0, 0x11c42012);
+-		airoha_xpon_phy_write(priv, XPON_FREQ_CTRL, 0x54101801);
+-		airoha_xpon_phy_write(priv, XPON_CDR_CTRL, 0x00380013);
+-
+-		if (xtal_25m) {
+-			ncpo = EN7523_GPON_NCPO_25M;
+-		} else {
+-			airoha_xpon_phy_write(priv, XPON_ANALOG_CTRL4, 0x001000f0);
+-			airoha_xpon_phy_write(priv, XPON_KBAND_XTAL40, 0x00000020);
+-			ncpo = EN7523_GPON_NCPO_40M;
+-		}
+-		airoha_xpon_phy_write(priv, XPON_PMA_NCPO_TX, ncpo);
+-		airoha_xpon_phy_write(priv, XPON_PMA_NCPO_RX, ncpo);
+-		airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL19, GENMASK(15, 0), 0x0b02);
+-		airoha_xpon_phy_rmw(priv, XPON_PMA_TDC_CFG, GENMASK(11, 8), 0x200);
+-		airoha_xpon_phy_rmw(priv, XPON_SERDES_CTRL2, BIT(8), 0);
+-
+-		dev_info(priv->dev, "EN7523 GPON PMA: xtal=%s ncpo=%#010x\n",
+-			 xtal_25m ? "25MHz" : "40MHz", ncpo);
+-	}
+-
+-	ret = airoha_xpon_phy_configure_integrated_pma(priv);
+-	if (ret)
+-		return ret;
+-
+-	/*
+-	 * Complete the stock EN7523 LCPLL load/enable sequence that
+-	 * airoha_xpon_phy_configure_integrated_pma() omits (0x4128, 0x4134
+-	 * load pulse, re-asserting PMA_CTRL0 bit 28 + bit 30, and K-band).
+-	 */
+-	airoha_xpon_phy_write(priv, XPON_PMA_LCPLL_CFG0, 0x00000304);
+-	airoha_xpon_phy_rmw(priv, XPON_PMA_LCPLL_TRIG, BIT(28), BIT(28));
+-	udelay(100);
+-	airoha_xpon_phy_rmw(priv, XPON_PMA_LCPLL_TRIG, BIT(28), 0);
+-	mdelay(1);
+-	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(28), BIT(28));
+-	airoha_xpon_phy_rmw(priv, XPON_PMA_CTRL0, BIT(30), BIT(30));
+-
+-	val = airoha_xpon_phy_read(priv, XPON_SERDES_RESET);
+-	airoha_xpon_phy_write(priv, XPON_SERDES_RESET,
+-			      val | XPON_SERDES_RESET_RX | XPON_SERDES_RESET_CDR);
+-	udelay(10);
+-	airoha_xpon_phy_write(priv, XPON_SERDES_RESET,
+-			      (val | XPON_SERDES_RESET_CDR) & ~XPON_SERDES_RESET_RX);
+-	mdelay(1);
+-
+-	airoha_en7523_k_band(priv);
+-
+-	return 0;
++	 * Run the exact stock GW040-NS Mode_Config_7523() + pon_phy_scu_reset_init()
++	 * sequence. Do NOT re-assert XPON_PMA_CTRL0 BIT(28) or run non-stock
++	 * LCPLL/NCPO/K-band writes: stock GW040-NS clears CTRL0[28] (0x60000000)
++	 * and never touches 0x4128/0x4130/0x4134/0x4148/0x4614..0x4620 during init.
++	 */
++	return airoha_xpon_phy_configure_integrated_pma(priv);
+ }
+ 
+ static void
+@@ -1292,17 +1208,15 @@
+ 		state = FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1);
+ 		if (state != XPON_PHYSTA1_READY)
+ 			dev_info_ratelimited(priv->dev,
+-				"xPON PHY wait: state=%u sta1=%#010x int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x ncpo=%#010x\n",
+-				state, sta1,
++				"xPON PHY wait: state=%u sta1=%#010x fw=%u int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x\n",
++				state, sta1, airoha_xpon_phy_fw_ready(priv),
+ 				airoha_xpon_phy_read(priv, XPON_INT_STATUS),
+ 				priv->soc->has_integrated_pma ?
+ 					airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS) : 0,
+ 				priv->soc->has_integrated_pma ?
+ 					airoha_xpon_phy_read(priv, XPON_PMA_CTRL0) : 0,
+ 				priv->soc->has_integrated_pma ?
+-					airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0,
+-				priv->soc->has_integrated_pma ?
+-					airoha_xpon_phy_read(priv, XPON_PMA_NCPO_TX) : 0);
++					airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0);
+ 	}
+ 	if (state == XPON_PHYSTA1_READY) {
+ 		if (!priv->ready_reported)
+@@ -1320,8 +1234,14 @@
+ 		 * in state 2 and LOS is deasserted, pulse the RX PLL/counter reset.
+ 		 * With LOS asserted, leave the PHY powered and simply wait.
+ 		 */
++		/*
++		 * On EN7523 (no_fec_status_reg), airoha_xpon_phy_los() is
++		 * derived from !PHY_READY so !los would always be false while
++		 * syncing; allow periodic RX PLL/counter reset in SYNCING state.
++		 */
+ 		if (state == XPON_PHYSTA1_SYNCING &&
+-		    !airoha_xpon_phy_los(priv)) {
++		    (priv->soc->no_fec_status_reg ||
++		     !airoha_xpon_phy_los(priv))) {
+ 			val = airoha_xpon_phy_read(priv, XPON_PHYSET3);
+ 			airoha_xpon_phy_write(priv, XPON_PHYSET3,
+ 					      val | XPON_PHYSET3_PLL_RST |
+@@ -1569,6 +1489,7 @@
+ 	.gpon_bit_delay_reg = XPON_GPON_TX_BIT_DELAY,
+ 	.gpon_bit_delay_mask = XPON_GPON_TX_BIT_DELAY_MASK,
+ 	.has_integrated_pma = true,
++	.manages_fw_ready = true,
+ 	.no_ext_preamble_reg = true,
+ 	.no_fec_status_reg = true,
+ 	.configure = airoha_en7523_xpon_phy_configure,
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -4953,6 +4953,7 @@
+ 	.gpon_idle_gem_threshold = GPON_IDLE_GEM_THLD_EN7523,
+ 	.en7523_gpon_defaults = true,
+ 	.gpon_reset_on_start = true,
++	.gpon_rearm_tx_on_overhead = true,
+ };
+ 
+ static const struct airoha_xpon_match_data en751221_xpon_data = {
