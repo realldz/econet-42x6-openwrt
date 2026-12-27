@@ -137,10 +137,6 @@ function device_arg(request) {
 	return d == null ? DEVICE_DEFAULT : d;
 }
 
-function native_error(request, operation) {
-	return reply_native_error(request, native_failure(operation));
-}
-
 function native_failure(operation) {
 	let error = omci.error();
 
@@ -158,6 +154,10 @@ function reply_native_error(request, failure) {
 
 	request.reply(failure, status);
 	return null;
+}
+
+function native_error(request, operation) {
+	return reply_native_error(request, native_failure(operation));
 }
 
 function profile_value(value) {

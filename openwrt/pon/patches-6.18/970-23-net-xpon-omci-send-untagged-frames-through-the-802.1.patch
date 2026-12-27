@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:46:43 +0700
+Subject: [PATCH] net: xpon: omci: send untagged frames through the 802.1p
+ mapper
+
+A mapper only made rules per priority, so frames without a tag matched
+nothing and were dropped. Use the default P-bit, or the priority of DSCP
+0, for them. Also take the VLAN of a path from class 78 when neither class
+84 nor 171 gives one.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c |  6 +-
+ include/net/xpon/omci.h                  |  3 +-
+ net/xpon/omci/agent.c                    | 92 +++++++++++++++++++++---
+ net/xpon/omci/me.c                       |  2 +-
+ 4 files changed, 91 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 67517f7..905f3ad 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4102,7 +4102,8 @@ airoha_eth_xpon_lookup_service(struct airoha_gdm_dev *dev,
+ 			const struct airoha_xpon_service_cfg *service =
+ 				&tbl->entries[i];
+ 
+-			if (service->default_service)
++			if (service->default_service &&
++			    (!service->pcp_valid || !vlan_valid))
+ 				fallback = service;
+ 			if (!service->vlan_valid && !service->pcp_valid)
+ 				continue;
+@@ -4136,7 +4137,8 @@ found_rcu:
+ 		service = &dev->xpon_services[i];
+ 		if (!service->valid)
+ 			continue;
+-		if (service->default_service)
++		if (service->default_service &&
++		    (!service->pcp_valid || !vlan_valid))
+ 			fallback = service;
+ 		if (!service->vlan_valid && !service->pcp_valid)
+ 			continue;
+diff --git a/include/net/xpon/omci.h b/include/net/xpon/omci.h
+index 9290a63..f3452fa 100644
+--- a/include/net/xpon/omci.h
++++ b/include/net/xpon/omci.h
+@@ -291,7 +291,8 @@ struct omci_gem_counters {
+  * @vlan_treatment_valid: @vlan_treatment requires backend processing
+  * @multicast_ani_valid: @multicast_ani_entity_id was profile-resolved
+  * @multicast: service represents a multicast GEM path
+- * @default_service: fallback service when no VLAN/PCP rule matches
++ * @default_service: fallback service when no VLAN/PCP rule matches; only for
++ *	frames without a tag if @pcp_valid is set as well
+  */
+ struct omci_service_config {
+ 	u32 cookie;
+diff --git a/net/xpon/omci/agent.c b/net/xpon/omci/agent.c
+index cc076f3..bee4ce8 100644
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -136,6 +136,15 @@ static bool omci_agent_result_can_be_faked(u8 result)
+ 
+ #define OMCI_ONU_G_DYING_GASP_ALARM	7
+ 
++/* Offsets in the data of the 802.1p mapper and of class 78 */
++#define OMCI_MAPPER_UNMARKED_OPTION	18
++#define OMCI_MAPPER_DSCP_MAP		19
++#define OMCI_MAPPER_DEFAULT_PBIT	43
++#define OMCI_VLAN_TAGGING_UPSTREAM_MODE	0
++#define OMCI_VLAN_TAGGING_TCI		1
++#define OMCI_VLAN_TAGGING_TYPE		4
++#define OMCI_VLAN_TAGGING_POINTER	5
++
+ #define OMCI_ETHERNET_SLOT		0x01
+ #define OMCI_VEIP_SLOT			0x0a
+ #define OMCI_GPON_SLOT			0x80
+@@ -2602,6 +2611,7 @@ omci_agent_stage_service_rule_locked(struct omci_device *odev,
+ 				     u16 lan_port_entity,
+ 				     u16 uni_entity, u16 gem_iwtp_entity,
+ 				     u8 mapper_pcp, bool mapper_pcp_valid,
++				     bool untagged,
+ 				     const struct omci_vlan_filter_entry *filter,
+ 				     const struct omci_extended_vlan_rule *ext_rule,
+ 				     u16 selector, bool *default_installed,
+@@ -2731,7 +2741,8 @@ omci_agent_stage_service_rule_locked(struct omci_device *odev,
+ 		if (!network_vlan)
+ 			return -EOPNOTSUPP;
+ 	}
+-	if (!service.vlan_valid && !service.pcp_valid && !*default_installed) {
++	if (!service.vlan_valid && (!service.pcp_valid || untagged) &&
++	    !*default_installed) {
+ 		service.default_service = true;
+ 		*default_installed = true;
+ 	}
+@@ -2777,17 +2788,54 @@ omci_agent_vlan_associated(const struct omci_mib_object *object,
+ 	return false;
+ }
+ 
++static bool
++omci_agent_vlan_tagging_associated(const struct omci_mib_object *object,
++				   u16 lan_port_entity, u16 uni_entity,
++				   u16 bridge_port_entity, u16 service_entity)
++{
++	u16 pointer = get_unaligned_be16(object->data +
++					 OMCI_VLAN_TAGGING_POINTER);
++
++	switch (object->data[OMCI_VLAN_TAGGING_TYPE]) {
++	case 0:	/* The Ethernet UNI with the same entity ID */
++		return object->entity_id == uni_entity;
++	case 2:	/* 802.1p mapper */
++		return pointer == service_entity;
++	case 3:	/* MAC bridge port */
++		return pointer == lan_port_entity ||
++		       pointer == bridge_port_entity;
++	case 5:	/* GEM interworking termination point */
++		return pointer == service_entity;
++	case 10: /* Ethernet UNI */
++	case 11: /* VEIP */
++		return pointer == uni_entity;
++	default:
++		return false;
++	}
++}
++
++/* Which priority of the mapper a frame without a tag has. */
++static u8 omci_agent_untagged_pcp(const struct omci_mib_object *mapper)
++{
++	if (mapper->data[OMCI_MAPPER_UNMARKED_OPTION])
++		return mapper->data[OMCI_MAPPER_DEFAULT_PBIT] & 7;
++
++	/* From the DSCP; only the one of ordinary traffic is looked at. */
++	return mapper->data[OMCI_MAPPER_DSCP_MAP] >> 5;
++}
++
+ static int
+ omci_agent_stage_path_locked(struct omci_device *odev,
+ 			     struct xarray *services,
+ 			     const struct omci_mib_object *lan_port,
+ 			     u16 uni_entity, u16 bridge_port_entity,
+ 			     u16 service_entity, u16 gem_iwtp_entity,
+-			     u8 pcp, bool pcp_valid, bool multicast,
+-			     u16 ani_entity_id, bool ani_valid,
++			     u8 pcp, bool pcp_valid, bool untagged,
++			     bool multicast, u16 ani_entity_id, bool ani_valid,
+ 			     bool *default_installed)
+ {
+ 	struct omci_agent *agent = &odev->agent;
++	struct omci_vlan_filter_entry tag = {};
+ 	struct omci_mib_object *object;
+ 	unsigned long index;
+ 	u16 selector = pcp_valid ? 0x100 | pcp : 0;
+@@ -2819,6 +2867,7 @@ omci_agent_stage_path_locked(struct omci_device *odev,
+ 			ret = omci_agent_stage_service_rule_locked(
+ 				odev, services, lan_port->entity_id,
+ 				uni_entity, gem_iwtp_entity, pcp, pcp_valid,
++				untagged,
+ 				&object->vlan_filter.entries[i], NULL,
+ 				selector + i + 1, default_installed,
+ 				multicast, ani_entity_id, ani_valid);
+@@ -2851,7 +2900,7 @@ omci_agent_stage_path_locked(struct omci_device *odev,
+ 				ret = omci_agent_stage_service_rule_locked(
+ 					odev, services, lan_port->entity_id,
+ 					uni_entity, gem_iwtp_entity, pcp,
+-					pcp_valid, NULL,
++					pcp_valid, untagged, NULL,
+ 					&object->extended_vlan.rules[i],
+ 					selector + i + 0x20, default_installed,
+ 					multicast, ani_entity_id, ani_valid);
+@@ -2867,9 +2916,35 @@ omci_agent_stage_path_locked(struct omci_device *odev,
+ 	if (installed)
+ 		return 0;
+ 
++	/* The tag that class 78 adds is the one the frames have on pon0. */
++	xa_for_each(&agent->mib, index, object) {
++		if (omci_mib_object_active(agent, object) &&
++		    object->class_id == OMCI_CLASS_VLAN_TAGGING_OPERATION &&
++		    object->data[OMCI_VLAN_TAGGING_UPSTREAM_MODE] &&
++		    omci_agent_vlan_tagging_associated(object,
++				lan_port->entity_id, uni_entity,
++				bridge_port_entity, service_entity)) {
++			tag.vid = get_unaligned_be16(object->data +
++						     OMCI_VLAN_TAGGING_TCI) &
++				  VLAN_VID_MASK;
++			break;
++		}
++	}
++
++	if (tag.vid) {
++		ret = omci_agent_stage_service_rule_locked(
++			odev, services, lan_port->entity_id, uni_entity,
++			gem_iwtp_entity, pcp, pcp_valid, untagged, &tag, NULL,
++			selector + 1, default_installed, multicast,
++			ani_entity_id, ani_valid);
++		/* Frames with another tag, or none, may still use the first. */
++		if (ret || pcp_valid || *default_installed)
++			return ret;
++	}
++
+ 	return omci_agent_stage_service_rule_locked(
+ 		odev, services, lan_port->entity_id, uni_entity, gem_iwtp_entity,
+-		pcp, pcp_valid, NULL, NULL, selector, default_installed,
++		pcp, pcp_valid, untagged, NULL, NULL, selector, default_installed,
+ 		multicast, ani_entity_id, ani_valid);
+ }
+ 
+@@ -2919,7 +2994,7 @@ omci_agent_resolve_bridge_locked(struct omci_device *odev,
+ 			ret = omci_agent_stage_path_locked(
+ 				odev, services, lan_port, uni_entity,
+ 				wan_port->entity_id, gem_iwtp_entity,
+-				gem_iwtp_entity, 0, false, multicast,
++				gem_iwtp_entity, 0, false, false, multicast,
+ 				ani_entity_id, ani_valid, default_installed);
+ 			if (ret && ret != -ENOENT)
+ 				return ret;
+@@ -2940,8 +3015,9 @@ omci_agent_resolve_bridge_locked(struct omci_device *odev,
+ 			ret = omci_agent_stage_path_locked(
+ 				odev, services, lan_port, uni_entity,
+ 				wan_port->entity_id, mapper_entity,
+-				gem_iwtp_entity, pcp, true, false, 0, false,
+-				default_installed);
++				gem_iwtp_entity, pcp, true,
++				pcp == omci_agent_untagged_pcp(mapper),
++				false, 0, false, default_installed);
+ 			if (ret && ret != -ENOENT)
+ 				return ret;
+ 		}
+diff --git a/net/xpon/omci/me.c b/net/xpon/omci/me.c
+index f121e98..fe3eeec 100644
+--- a/net/xpon/omci/me.c
++++ b/net/xpon/omci/me.c
+@@ -709,7 +709,7 @@ static const struct omci_me_desc omci_me_descs[] = {
+ 	PM_DESC(OMCI_CLASS_MAC_BRIDGE_PM, 1),
+ 	PM_DESC(OMCI_CLASS_MAC_BRIDGE_PORT_PM, 5),
+ 	STANDARD_DESC(OMCI_CLASS_VLAN_TAGGING_OPERATION, omci_vlan_tagging_attrs,
+-		      0, LAYER2, PARSED),
++		      DP, LAYER2, PROVISIONED),
+ 	STANDARD_DESC(OMCI_CLASS_MAC_BRIDGE_PORT_PREASSIGN,
+ 		      omci_bridge_port_preassign_attrs, ONU, LAYER2, PARSED),
+ 	STANDARD_DESC(OMCI_CLASS_VLAN_TAGGING_FILTER_DATA,

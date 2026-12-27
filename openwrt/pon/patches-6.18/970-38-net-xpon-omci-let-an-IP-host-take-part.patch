@@ -1,0 +1,508 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:38:51 +0700
+Subject: [PATCH] net: xpon: omci: let an IP host take part
+
+An OLT may give the ONU an address of its own for management, through IP host
+config data (class 134) and a bridge port of TP type 4. User space runs the
+IP stack and creates the instance; without one nothing changes.
+
+- A bridge with an IP host gets services while its IP stack is enabled. Its
+  VLANs come from the same managed entities as those of the UNIs; those of the
+  UNIs come first.
+- The current addresses are the ones that were set unless DHCP is enabled.
+  Then the OLT is told about new addresses and names.
+- A MIB reset clears what the OLT has set and keeps the instance.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ net/xpon/omci/agent.c     | 111 +++++++++++++++++++++++++++++++++-----
+ net/xpon/omci/alarm.c     |  42 +++++++++++++++
+ net/xpon/omci/internal.h  |  16 ++++++
+ net/xpon/omci/me.c        |   2 +-
+ net/xpon/omci/omci_test.c | 107 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 263 insertions(+), 15 deletions(-)
+
+diff --git a/net/xpon/omci/agent.c b/net/xpon/omci/agent.c
+index dae3c52..8b51044 100644
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -462,6 +462,14 @@ static void omci_agent_increment_mib_sync_locked(struct omci_agent *agent)
+ 	omci_agent_set_mib_sync_locked(agent, sync ?: 1);
+ }
+ 
++/* Without DHCP the current values are the ones that were set. */
++static void omci_ip_host_update(struct omci_mib_object *object)
++{
++	if (!(object->data[0] & OMCI_IP_HOST_O_DHCP))
++		memcpy(object->data + OMCI_IP_HOST_CURRENT_OFFSET,
++		       object->data + OMCI_IP_HOST_MANUAL_OFFSET, 5 * 4);
++}
++
+ static int omci_mib_store_locked(struct omci_agent *agent,
+ 				 const struct omci_mib_object *source)
+ {
+@@ -2281,16 +2289,33 @@ static size_t omci_agent_upload_next_locked(struct omci_agent *agent,
+ 	return len;
+ }
+ 
++/* What the OLT wrote goes, what the ONU has found out stays. */
++static void omci_ip_host_reset(const struct omci_me_desc *desc,
++			       struct omci_mib_object *object)
++{
++	unsigned int i, offset = 0;
++
++	for (i = 0; i < desc->num_attrs; offset += desc->attrs[i++].len)
++		if (desc->attrs[i].access & OMCI_ATTR_ACCESS_WRITE)
++			memset(object->data + offset, 0, desc->attrs[i].len);
++	object->changed = 0;
++	omci_ip_host_update(object);
++}
++
+ static void omci_agent_reset_olt_objects_locked(struct omci_agent *agent)
+ {
+ 	struct omci_mib_object *object;
+ 	unsigned long index;
+ 
+ 	xa_for_each(&agent->mib, index, object) {
+-		if (object->origin != OMCI_MIB_ORIGIN_OLT)
+-			continue;
+-		xa_erase(&agent->mib, index);
+-		kfree(object);
++		if (object->origin == OMCI_MIB_ORIGIN_OLT) {
++			xa_erase(&agent->mib, index);
++			kfree(object);
++		} else if (object->class_id == OMCI_CLASS_IP_HOST_CONFIG) {
++			omci_ip_host_reset(omci_me_lookup(agent,
++							  object->class_id),
++					   object);
++		}
+ 	}
+ }
+ 
+@@ -2565,6 +2590,11 @@ static bool omci_agent_uni_enabled(struct omci_agent *agent, u8 tp_type,
+ 		object = omci_mib_lookup(agent, OMCI_CLASS_VEIP, entity_id);
+ 		return object && object->data[0] == 0;
+ 	}
++	if (tp_type == OMCI_BRIDGE_TP_IP_HOST) {
++		object = omci_mib_lookup(agent, OMCI_CLASS_IP_HOST_CONFIG,
++					 entity_id);
++		return object && object->data[0] & OMCI_IP_HOST_O_STACK;
++	}
+ 
+ 	return false;
+ }
+@@ -2770,11 +2800,25 @@ omci_agent_stage_service_rule_locked(struct omci_device *odev,
+ 	return omci_agent_stage_service(services, &service);
+ }
+ 
++/*
++ * IP hosts are numbered from 0, so their entity IDs say nothing without the
++ * type that goes with them.
++ */
+ static bool
+-omci_agent_vlan_associated(const struct omci_mib_object *object,
++omci_agent_vlan_associated(const struct omci_mib_object *object, u8 lan_type,
+ 			   u16 lan_port_entity, u16 uni_entity,
+ 			   u16 bridge_port_entity, u16 service_entity)
+ {
++	if (lan_type == OMCI_BRIDGE_TP_IP_HOST) {
++		if (object->class_id == OMCI_CLASS_EXTENDED_VLAN &&
++		    object->data[0] == OMCI_EXT_VLAN_IP_HOST)
++			return object->extended_vlan.valid &&
++			       object->extended_vlan.associated_me == uni_entity;
++		uni_entity = lan_port_entity;
++	} else if (object->class_id == OMCI_CLASS_EXTENDED_VLAN &&
++		   object->data[0] == OMCI_EXT_VLAN_IP_HOST) {
++		return false;
++	}
+ 	if (object->class_id == OMCI_CLASS_VLAN_TAGGING_FILTER_DATA)
+ 		return object->entity_id == lan_port_entity ||
+ 		       object->entity_id == uni_entity ||
+@@ -2795,8 +2839,9 @@ omci_agent_vlan_associated(const struct omci_mib_object *object,
+ 
+ static bool
+ omci_agent_vlan_tagging_associated(const struct omci_mib_object *object,
+-				   u16 lan_port_entity, u16 uni_entity,
+-				   u16 bridge_port_entity, u16 service_entity)
++				   u8 lan_type, u16 lan_port_entity,
++				   u16 uni_entity, u16 bridge_port_entity,
++				   u16 service_entity)
+ {
+ 	u16 pointer = get_unaligned_be16(object->data +
+ 					 OMCI_VLAN_TAGGING_POINTER);
+@@ -2804,6 +2849,9 @@ omci_agent_vlan_tagging_associated(const struct omci_mib_object *object,
+ 	switch (object->data[OMCI_VLAN_TAGGING_TYPE]) {
+ 	case 0:	/* The Ethernet UNI with the same entity ID */
+ 		return object->entity_id == uni_entity;
++	case 1:	/* IP host */
++		return lan_type == OMCI_BRIDGE_TP_IP_HOST &&
++		       pointer == uni_entity;
+ 	case 2:	/* 802.1p mapper */
+ 		return pointer == service_entity;
+ 	case 3:	/* MAC bridge port */
+@@ -2813,7 +2861,8 @@ omci_agent_vlan_tagging_associated(const struct omci_mib_object *object,
+ 		return pointer == service_entity;
+ 	case 10: /* Ethernet UNI */
+ 	case 11: /* VEIP */
+-		return pointer == uni_entity;
++		return lan_type != OMCI_BRIDGE_TP_IP_HOST &&
++		       pointer == uni_entity;
+ 	default:
+ 		return false;
+ 	}
+@@ -2844,6 +2893,7 @@ omci_agent_stage_path_locked(struct omci_device *odev,
+ 	struct omci_mib_object *object;
+ 	unsigned long index;
+ 	u16 selector = pcp_valid ? 0x100 | pcp : 0;
++	u8 lan_type = lan_port->data[3];
+ 	bool has_vlan_filter = false;
+ 	bool installed = false;
+ 	int ret;
+@@ -2863,8 +2913,9 @@ omci_agent_stage_path_locked(struct omci_device *odev,
+ 		if (!omci_mib_object_active(agent, object) ||
+ 		    object->class_id != OMCI_CLASS_VLAN_TAGGING_FILTER_DATA ||
+ 		    !object->vlan_filter.valid ||
+-		    !omci_agent_vlan_associated(object, lan_port->entity_id,
+-						 uni_entity, bridge_port_entity,
++		    !omci_agent_vlan_associated(object, lan_type,
++						 lan_port->entity_id, uni_entity,
++						 bridge_port_entity,
+ 						 service_entity))
+ 			continue;
+ 		has_vlan_filter = true;
+@@ -2895,7 +2946,7 @@ omci_agent_stage_path_locked(struct omci_device *odev,
+ 			if (!omci_mib_object_active(agent, object) ||
+ 			    object->class_id != OMCI_CLASS_EXTENDED_VLAN ||
+ 			    !object->extended_vlan.valid ||
+-			    !omci_agent_vlan_associated(object,
++			    !omci_agent_vlan_associated(object, lan_type,
+ 							lan_port->entity_id,
+ 							uni_entity,
+ 							bridge_port_entity,
+@@ -2926,7 +2977,7 @@ omci_agent_stage_path_locked(struct omci_device *odev,
+ 		if (omci_mib_object_active(agent, object) &&
+ 		    object->class_id == OMCI_CLASS_VLAN_TAGGING_OPERATION &&
+ 		    object->data[OMCI_VLAN_TAGGING_UPSTREAM_MODE] &&
+-		    omci_agent_vlan_tagging_associated(object,
++		    omci_agent_vlan_tagging_associated(object, lan_type,
+ 				lan_port->entity_id, uni_entity,
+ 				bridge_port_entity, service_entity)) {
+ 			tag.vid = get_unaligned_be16(object->data +
+@@ -3038,9 +3089,12 @@ static int omci_agent_reconcile_services_locked(struct omci_device *odev)
+ 	struct xarray desired;
+ 	unsigned long index;
+ 	bool default_installed = false;
++	int host = 0;
+ 	int ret;
+ 
+ 	xa_init(&desired);
++	/* What the subscriber has comes before what the ONU itself uses. */
++again:
+ 	xa_for_each(&agent->mib, index, object) {
+ 		u8 tp_type;
+ 
+@@ -3048,14 +3102,17 @@ static int omci_agent_reconcile_services_locked(struct omci_device *odev)
+ 		    object->class_id != OMCI_CLASS_MAC_BRIDGE_PORT_CONFIG_DATA)
+ 			continue;
+ 		tp_type = object->data[3];
+-		if (tp_type != OMCI_BRIDGE_TP_PPTP_ETH_UNI &&
+-		    tp_type != OMCI_BRIDGE_TP_VEIP)
++		if (host ? tp_type != OMCI_BRIDGE_TP_IP_HOST :
++			   tp_type != OMCI_BRIDGE_TP_PPTP_ETH_UNI &&
++			   tp_type != OMCI_BRIDGE_TP_VEIP)
+ 			continue;
+ 		ret = omci_agent_resolve_bridge_locked(
+ 			odev, &desired, object, &default_installed);
+ 		if (ret)
+ 			goto out;
+ 	}
++	if (!host++)
++		goto again;
+ 
+ 	ret = omci_agent_apply_services_locked(odev, &desired);
+ 
+@@ -3357,6 +3414,8 @@ static u8 omci_agent_set_locked(struct omci_device *odev, u16 class_id,
+ 	if (desc)
+ 		tables = applied & omci_me_table_mask(desc);
+ 	omci_mib_parse(object, applied);
++	if (class_id == OMCI_CLASS_IP_HOST_CONFIG)
++		omci_ip_host_update(object);
+ 	omci_alarm_restart_arc(agent, object, applied);
+ 
+ 	/* These rows select services, so they come before the services. */
+@@ -5134,6 +5193,28 @@ static void omci_mib_merge(const struct omci_me_desc *desc,
+ 	local->vlan_filter = stored->vlan_filter;
+ 	local->extended_vlan = stored->extended_vlan;
+ 	local->arc_until = stored->arc_until;
++	local->changed = stored->changed;
++}
++
++/* The OLT is told what DHCP assigned (G.988 9.4.1), not what it set itself. */
++static void omci_ip_host_changed(const struct omci_me_desc *desc,
++				 struct omci_mib_object *local,
++				 const struct omci_mib_object *stored)
++{
++	unsigned int i;
++
++	omci_ip_host_update(local);
++	if (!stored || !(local->data[0] & OMCI_IP_HOST_O_DHCP)) {
++		local->changed = 0;
++		return;
++	}
++	for (i = OMCI_IP_HOST_CURRENT_ADDRESS; i <= OMCI_IP_HOST_NAME; i++) {
++		unsigned int offset = omci_me_attr_offset(desc, i);
++
++		if (memcmp(local->data + offset, stored->data + offset,
++			   desc->attrs[i].len))
++			local->changed |= OMCI_ATTR_MASK(i);
++	}
+ }
+ 
+ int omci_agent_mib_set(struct omci_device *odev,
+@@ -5159,6 +5240,8 @@ int omci_agent_mib_set(struct omci_device *odev,
+ 	stored = omci_mib_lookup(agent, local->class_id, local->entity_id);
+ 	if (desc && stored && ~local->attr_mask & omci_me_attr_mask(desc))
+ 		omci_mib_merge(desc, local, stored);
++	if (local->class_id == OMCI_CLASS_IP_HOST_CONFIG && desc)
++		omci_ip_host_changed(desc, local, stored);
+ 	local->origin = OMCI_MIB_ORIGIN_LOCAL;
+ 	local->owner_profile = desc && (desc->flags & OMCI_ME_F_VENDOR) ?
+ 		agent->profile_effective : OMCI_OLT_PROFILE_UNSPEC;
+diff --git a/net/xpon/omci/alarm.c b/net/xpon/omci/alarm.c
+index 0194ad2..85104a9 100644
+--- a/net/xpon/omci/alarm.c
++++ b/net/xpon/omci/alarm.c
+@@ -318,6 +318,47 @@ static void omci_alarm_run_arc(struct omci_agent *agent,
+ 	}
+ }
+ 
++/* Tell the OLT which addresses and names the IP hosts have got. */
++static void omci_alarm_ip_hosts(struct omci_agent *agent,
++				struct sk_buff_head *queue)
++{
++	const struct omci_me_desc *desc =
++		omci_me_lookup(agent, OMCI_CLASS_IP_HOST_CONFIG);
++	struct omci_mib_object *object;
++	unsigned long index;
++
++	xa_for_each(&agent->mib, index, object) {
++		unsigned int i, len = 0;
++		u8 *pdu = NULL;
++		u16 mask = 0;
++
++		if (object->class_id != OMCI_CLASS_IP_HOST_CONFIG || !desc)
++			continue;
++		for (i = 0; object->changed && i < desc->num_attrs; i++) {
++			if (!(object->changed & OMCI_ATTR_MASK(i)))
++				continue;
++			/* 30 bytes fit, so each name goes by itself. */
++			if (!pdu || len + desc->attrs[i].len > 30) {
++				pdu = omci_alarm_queue_pdu(queue,
++						OMCI_MSG_TYPE_ATTR_VALUE_CHANGE,
++						object->class_id,
++						object->entity_id);
++				if (!pdu)
++					break;
++				len = 0;
++				mask = 0;
++			}
++			memcpy(pdu + 10 + len,
++			       object->data + omci_me_attr_offset(desc, i),
++			       desc->attrs[i].len);
++			len += desc->attrs[i].len;
++			mask |= OMCI_ATTR_MASK(i);
++			put_unaligned_be16(mask, pdu + 8);
++			object->changed &= ~OMCI_ATTR_MASK(i);
++		}
++	}
++}
++
+ static u64 omci_alarm_bip_sum(const struct omci_agent *agent,
+ 			      unsigned int seconds)
+ {
+@@ -487,6 +528,7 @@ static void omci_alarm_monitor(struct work_struct *work)
+ 	omci_pm_tick(odev);
+ 	if (up) {
+ 		omci_alarm_run_arc(agent, &queue);
++		omci_alarm_ip_hosts(agent, &queue);
+ 		omci_alarm_notify(agent, &queue);
+ 	}
+ unlock:
+diff --git a/net/xpon/omci/internal.h b/net/xpon/omci/internal.h
+index 22a72bd..d53425b 100644
+--- a/net/xpon/omci/internal.h
++++ b/net/xpon/omci/internal.h
+@@ -61,10 +61,24 @@
+ /* TP type of a MAC bridge port */
+ #define OMCI_BRIDGE_TP_PPTP_ETH_UNI	1
+ #define OMCI_BRIDGE_TP_8021P_MAPPER	3
++#define OMCI_BRIDGE_TP_IP_HOST		4
+ #define OMCI_BRIDGE_TP_GEM_IWTP	5
+ #define OMCI_BRIDGE_TP_MULTICAST_GEM_IWTP	6
+ #define OMCI_BRIDGE_TP_VEIP		11
+ 
++/* Attributes of IP host config data */
++#define OMCI_IP_HOST_CURRENT_ADDRESS	8
++#define OMCI_IP_HOST_DOMAIN		13
++#define OMCI_IP_HOST_NAME		14
++#define OMCI_IP_HOST_O_DHCP		BIT(0)
++#define OMCI_IP_HOST_O_STACK		BIT(3)
++/* Offsets of the five addresses in its data, as set and as they are */
++#define OMCI_IP_HOST_MANUAL_OFFSET	32
++#define OMCI_IP_HOST_CURRENT_OFFSET	52
++
++/* Association type of class 171 */
++#define OMCI_EXT_VLAN_IP_HOST		3
++
+ /* Offsets in the data of classes 130 and 78 */
+ #define OMCI_MAPPER_UNMARKED_OPTION	18
+ #define OMCI_MAPPER_DSCP_MAP		19
+@@ -110,6 +124,8 @@ struct omci_mib_object {
+ 	bool pending_delete;
+ 	/* End of alarm reporting control in seconds since boot, 0 if not set */
+ 	time64_t arc_until;
++	/* Attributes whose new values the OLT has not been told of */
++	u16 changed;
+ 	u8 data[OMCI_ME_MAX_DATA];
+ 	struct omci_olt_g olt_g;
+ 	struct omci_vlan_tagging_filter vlan_filter;
+diff --git a/net/xpon/omci/me.c b/net/xpon/omci/me.c
+index fe3eeec..d2e2634 100644
+--- a/net/xpon/omci/me.c
++++ b/net/xpon/omci/me.c
+@@ -722,7 +722,7 @@ static const struct omci_me_desc omci_me_descs[] = {
+ 	STANDARD_DESC(OMCI_CLASS_POWER_SHEDDING, omci_power_shedding_attrs,
+ 		      ONU, EQUIPMENT, PARSED),
+ 	STANDARD_DESC(OMCI_CLASS_IP_HOST_CONFIG, omci_ip_host_attrs,
+-		      ONU, LAYER3, PARSED),
++		      ONU | DP, LAYER3, PROVISIONED),
+ 	STANDARD_DESC(OMCI_CLASS_IP_HOST_PM, omci_ip_host_pm_attrs,
+ 		      PM, PERFORMANCE, PARSED),
+ 	STANDARD_DESC(OMCI_CLASS_TCP_UDP_CONFIG, omci_tcp_udp_attrs,
+diff --git a/net/xpon/omci/omci_test.c b/net/xpon/omci/omci_test.c
+index 97a6fe6..c8ae716 100644
+--- a/net/xpon/omci/omci_test.c
++++ b/net/xpon/omci/omci_test.c
+@@ -1708,6 +1708,112 @@ static void test_fuzz_frames(struct kunit *test)
+ 	KUNIT_EXPECT_LT(test, dropped, 39000);
+ }
+ 
++/* ---- IP host ---- */
++
++/* As the program that runs the IP stack writes it */
++static void host_says(struct omci_test *t, u16 mask, unsigned int offset,
++		      const void *value, size_t len)
++{
++	struct omci_mib_object *object;
++
++	object = kunit_kzalloc(t->test, sizeof(*object), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(t->test, object);
++	object->class_id = OMCI_CLASS_IP_HOST_CONFIG;
++	object->attr_mask = mask;
++	memcpy(object->data + offset, value, len);
++	KUNIT_ASSERT_EQ(t->test, omci_agent_mib_set(t->odev, object), 0);
++}
++
++static void test_ip_host(struct kunit *test)
++{
++	static const u8 mac[ETH_ALEN] = { 2, 0, 0, 0, 0, 9 };
++	u8 port[] = { 0, 2, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0 };
++	u8 wan[] = { 0, 2, 2, 3, 0x00, 0x31, 0, 0, 0, 0, 0, 0 };
++	u8 bridge[] = { 0, 1, 0, 0x80, 0, 20, 0, 2, 0, 15, 0, 0 };
++	u8 filter[27] = { 0, 46, [24] = 0x10, 1 };
++	u8 mapper[22], address[20] = {}, options = 0x08;
++	const struct omci_service_config *s;
++	struct omci_test *t = test->priv;
++	struct reply *r;
++	char name[25] = "example";
++	u8 *pdu;
++
++	/* The management bridge: an IP host, a mapper, GEM port 700, VLAN 46 */
++	create_gem(t, 0x20, 500);
++	create_bridge(t, 0x20, 0xffff);
++	create_gem(t, 0x27, 700);
++	memset(mapper, 0xff, sizeof(mapper));
++	put_unaligned_be16(0x27, mapper + 2);
++	mapper[20] = 1;
++	mapper[21] = 0;
++	create(t, OMCI_CLASS_8021P_MAPPER, 0x31, mapper, sizeof(mapper));
++	create(t, OMCI_CLASS_MAC_BRIDGE_SERVICE_PROFILE, 2, bridge,
++	       sizeof(bridge));
++	KUNIT_ASSERT_EQ(test, create(t, OMCI_CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
++				     0x21, port, sizeof(port)), OK);
++	KUNIT_ASSERT_EQ(test, create(t, OMCI_CLASS_MAC_BRIDGE_PORT_CONFIG_DATA,
++				     0x22, wan, sizeof(wan)), OK);
++	KUNIT_ASSERT_EQ(test, create(t, OMCI_CLASS_VLAN_TAGGING_FILTER_DATA,
++				     0x22, filter, sizeof(filter)), OK);
++	KUNIT_EXPECT_NULL(test, find_service(t, 700));
++
++	/* There is a stack, and the OLT turns it on. */
++	host_says(t, OMCI_ATTR_MASK(1), 1, mac, sizeof(mac));
++	KUNIT_EXPECT_NULL(test, find_service(t, 700));
++	KUNIT_EXPECT_EQ(test, set(t, OMCI_CLASS_IP_HOST_CONFIG, 0,
++				  OMCI_ATTR_MASK(0), &options, 1), OK);
++	s = find_service(t, 700);
++	KUNIT_ASSERT_NOT_NULL(test, s);
++	KUNIT_EXPECT_TRUE(test, s->vlan_valid && s->vlan_id == 46);
++	KUNIT_EXPECT_NOT_NULL(test, find_service(t, 500));
++
++	/* Without DHCP, the current address is the one that was set. */
++	put_unaligned_be32(ROUTER, address);
++	set(t, OMCI_CLASS_IP_HOST_CONFIG, 0, OMCI_ATTR_MASK(3), address, 4);
++	r = get(t, OMCI_CLASS_IP_HOST_CONFIG, 0,
++		OMCI_ATTR_MASK(1) | OMCI_ATTR_MASK(8));
++	KUNIT_EXPECT_EQ(test, r->data[0], OK);
++	KUNIT_EXPECT_MEMEQ(test, r->data + 3, mac, ETH_ALEN);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r->data + 9), ROUTER);
++	msleep(2000);
++	KUNIT_EXPECT_NULL(test, heard(t));
++
++	/* With it, the OLT hears of the new one. What it set stays. */
++	options = 0x09;
++	set(t, OMCI_CLASS_IP_HOST_CONFIG, 0, OMCI_ATTR_MASK(0), &options, 1);
++	memset(address, 1, sizeof(address));
++	put_unaligned_be32(SERVER, address);
++	host_says(t, OMCI_ATTR_MASK(8) | OMCI_ATTR_MASK(9) | OMCI_ATTR_MASK(10) |
++		  OMCI_ATTR_MASK(11) | OMCI_ATTR_MASK(12),
++		  OMCI_IP_HOST_CURRENT_OFFSET, address, 20);
++	host_says(t, OMCI_ATTR_MASK(13), 72, name, 25);
++	msleep(2000);
++	pdu = heard(t);
++	KUNIT_ASSERT_NOT_NULL(test, pdu);
++	KUNIT_EXPECT_EQ(test, pdu[2], OMCI_MSG_TYPE_ATTR_VALUE_CHANGE);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be16(pdu + 8), 0x00f8);
++	KUNIT_EXPECT_MEMEQ(test, pdu + 10, address, 20);
++	pdu = heard(t);
++	KUNIT_ASSERT_NOT_NULL(test, pdu);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be16(pdu + 8), OMCI_ATTR_MASK(13));
++	KUNIT_EXPECT_STREQ(test, pdu + 10, name);
++	KUNIT_EXPECT_NULL(test, heard(t));
++	r = get(t, OMCI_CLASS_IP_HOST_CONFIG, 0,
++		OMCI_ATTR_MASK(0) | OMCI_ATTR_MASK(3));
++	KUNIT_EXPECT_EQ(test, r->data[3], 0x09);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r->data + 4), ROUTER);
++
++	/* The next OLT finds the host as it was made. */
++	ask(t, OMCI_MSG_TYPE_MIB_RESET, OMCI_CLASS_ONU_DATA, 0, NULL, 0);
++	r = get(t, OMCI_CLASS_IP_HOST_CONFIG, 0, OMCI_ATTR_MASK(0) |
++		OMCI_ATTR_MASK(1) | OMCI_ATTR_MASK(3) | OMCI_ATTR_MASK(8));
++	KUNIT_EXPECT_EQ(test, r->data[3], 0);
++	KUNIT_EXPECT_MEMEQ(test, r->data + 4, mac, ETH_ALEN);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r->data + 10), 0);
++	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r->data + 14), 0);
++	KUNIT_EXPECT_NULL(test, find_service(t, 700));
++}
++
+ /* The groups a subscriber has bought for a while come in rows of two parts. */
+ static void test_preview_table(struct kunit *test)
+ {
+@@ -1910,6 +2016,7 @@ static struct kunit_case omci_test_cases[] = {
+ 	KUNIT_CASE_SLOW(test_rates),
+ 	KUNIT_CASE(test_port_filters),
+ 	KUNIT_CASE(test_priorities),
++	KUNIT_CASE(test_ip_host),
+ 	KUNIT_CASE_SLOW(test_fuzz_frames),
+ 	KUNIT_CASE(test_preview_table),
+ 	KUNIT_CASE(test_local_set),

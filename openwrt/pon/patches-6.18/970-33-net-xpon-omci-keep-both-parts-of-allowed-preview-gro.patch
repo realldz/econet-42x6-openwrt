@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:37:43 +0700
+Subject: [PATCH] net: xpon: omci: keep both parts of allowed preview groups
+
+A row of the allowed preview groups table (class 310) comes in two parts: one
+with the source, one with the group and the time. Both have the same row key,
+so the second one replaced the first, and the OLT read back half of what it
+had written. Tell them apart, as is done for the access control lists.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ net/xpon/omci/omci_test.c | 30 +++++++++++++++++++++++++++++
+ net/xpon/omci/table.c     | 40 ++++++++++++++++++++++++++-------------
+ 2 files changed, 57 insertions(+), 13 deletions(-)
+
+diff --git a/net/xpon/omci/omci_test.c b/net/xpon/omci/omci_test.c
+index f7e80d1..2fdc274 100644
+--- a/net/xpon/omci/omci_test.c
++++ b/net/xpon/omci/omci_test.c
+@@ -840,6 +840,35 @@ static void test_vlan_tagging(struct kunit *test)
+ 	KUNIT_EXPECT_NULL(test, find_service(t, 500));
+ }
+ 
++/* ---- Multicast ---- */
++
++/* The groups a subscriber has bought for a while come in rows of two parts. */
++static void test_preview_table(struct kunit *test)
++{
++	struct omci_test *t = test->priv;
++	u8 subscriber[10] = {}, row[22] = { 0x40, 1 };
++	struct reply *r;
++
++	KUNIT_ASSERT_EQ(test, create(t, OMCI_CLASS_MULTICAST_SUBSCRIBER, 0x11,
++				     subscriber, sizeof(subscriber)), OK);
++	KUNIT_EXPECT_EQ(test, set(t, OMCI_CLASS_MULTICAST_SUBSCRIBER, 0x11,
++				  OMCI_ATTR_MASK(6), row, 22), OK);
++	row[0] = 0x48;
++	KUNIT_EXPECT_EQ(test, set(t, OMCI_CLASS_MULTICAST_SUBSCRIBER, 0x11,
++				  OMCI_ATTR_MASK(6), row, 22), OK);
++	r = get(t, OMCI_CLASS_MULTICAST_SUBSCRIBER, 0x11, OMCI_ATTR_MASK(6));
++	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r->data + 3), 44);
++	/* There is no part 2. */
++	row[0] = 0x50;
++	KUNIT_EXPECT_NE(test, set(t, OMCI_CLASS_MULTICAST_SUBSCRIBER, 0x11,
++				  OMCI_ATTR_MASK(6), row, 22), OK);
++	/* A delete takes both. */
++	row[0] = 0x80;
++	set(t, OMCI_CLASS_MULTICAST_SUBSCRIBER, 0x11, OMCI_ATTR_MASK(6), row, 22);
++	r = get(t, OMCI_CLASS_MULTICAST_SUBSCRIBER, 0x11, OMCI_ATTR_MASK(6));
++	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r->data + 3), 0);
++}
++
+ /* ---- Anything at all ---- */
+ 
+ static void fuzz(struct kunit *test, bool permissive)
+@@ -982,6 +1011,7 @@ static struct kunit_case omci_test_cases[] = {
+ 	KUNIT_CASE(test_gem_pm),
+ 	KUNIT_CASE(test_mapper_untagged),
+ 	KUNIT_CASE(test_vlan_tagging),
++	KUNIT_CASE(test_preview_table),
+ 	KUNIT_CASE_SLOW(test_fuzz_strict),
+ 	KUNIT_CASE_SLOW(test_fuzz_permissive),
+ 	{}
+diff --git a/net/xpon/omci/table.c b/net/xpon/omci/table.c
+index 09e7fb1..7ea96cf 100644
+--- a/net/xpon/omci/table.c
++++ b/net/xpon/omci/table.c
+@@ -23,6 +23,8 @@
+ #define OMCI_MULTICAST_CTRL_CLEAR	3
+ #define OMCI_MULTICAST_ROW_PART		GENMASK(13, 11)
+ #define OMCI_MULTICAST_ROW_KEY		GENMASK(9, 0)
++/* Index of the allowed preview groups in class 310 */
++#define OMCI_MULTICAST_ALLOWED		6
+ 
+ /* Filter byte of the MAC bridge port filter table. */
+ #define OMCI_MAC_FILTER_OP		GENMASK(7, 6)
+@@ -46,7 +48,17 @@ enum omci_table_op {
+ 	OMCI_TABLE_INVALID,
+ };
+ 
+-static enum omci_table_op omci_table_op(u16 class_id, const u8 *row, u8 row_len)
++/* Of 309 a row has up to three parts, of the allowed preview groups two. */
++static unsigned int omci_table_parts(u16 class_id, u8 index)
++{
++	if (class_id == OMCI_CLASS_MULTICAST_PROFILE)
++		return 3;
++	return class_id == OMCI_CLASS_MULTICAST_SUBSCRIBER &&
++	       index == OMCI_MULTICAST_ALLOWED ? 2 : 1;
++}
++
++static enum omci_table_op omci_table_op(u16 class_id, u8 index, const u8 *row,
++					u8 row_len)
+ {
+ 	switch (class_id) {
+ 	case OMCI_CLASS_MAC_BRIDGE_PORT_FILTER:
+@@ -66,10 +78,11 @@ static enum omci_table_op omci_table_op(u16 class_id, const u8 *row, u8 row_len)
+ 	case OMCI_CLASS_MULTICAST_SUBSCRIBER:
+ 		switch (row[0] >> 6) {
+ 		case OMCI_MULTICAST_CTRL_WRITE:
+-			/* Row parts 3 to 7 are reserved. */
+-			if (class_id == OMCI_CLASS_MULTICAST_PROFILE &&
++			/* The other row parts are reserved. */
++			if (omci_table_parts(class_id, index) > 1 &&
+ 			    FIELD_GET(OMCI_MULTICAST_ROW_PART,
+-				      get_unaligned_be16(row)) > 2)
++				      get_unaligned_be16(row)) >=
++			    omci_table_parts(class_id, index))
+ 				return OMCI_TABLE_INVALID;
+ 			return OMCI_TABLE_WRITE;
+ 		case OMCI_MULTICAST_CTRL_DELETE:
+@@ -84,7 +97,8 @@ static enum omci_table_op omci_table_op(u16 class_id, const u8 *row, u8 row_len)
+ }
+ 
+ /* A delete takes all parts of a multicast row, a write only one. */
+-static u32 omci_table_key(u16 class_id, const u8 *row, enum omci_table_op op)
++static u32 omci_table_key(u16 class_id, u8 index, const u8 *row,
++			  enum omci_table_op op)
+ {
+ 	u16 mask = OMCI_MULTICAST_ROW_KEY;
+ 
+@@ -92,10 +106,10 @@ static u32 omci_table_key(u16 class_id, const u8 *row, enum omci_table_op op)
+ 	case OMCI_CLASS_MAC_BRIDGE_PORT_FILTER:
+ 		return row[0];
+ 	case OMCI_CLASS_MULTICAST_PROFILE:
+-		if (op == OMCI_TABLE_WRITE)
+-			mask |= OMCI_MULTICAST_ROW_PART;
+-		fallthrough;
+ 	case OMCI_CLASS_MULTICAST_SUBSCRIBER:
++		if (op == OMCI_TABLE_WRITE &&
++		    omci_table_parts(class_id, index) > 1)
++			mask |= OMCI_MULTICAST_ROW_PART;
+ 		return get_unaligned_be16(row) & mask;
+ 	default:
+ 		return get_unaligned_be32(row);
+@@ -124,7 +138,7 @@ static u8 *omci_table_row(struct omci_table *table, unsigned int row)
+ int omci_table_set_row(struct omci_agent *agent, u16 class_id, u16 entity_id,
+ 		       u8 index, const u8 *row, u8 row_len)
+ {
+-	enum omci_table_op op = omci_table_op(class_id, row, row_len);
++	enum omci_table_op op = omci_table_op(class_id, index, row, row_len);
+ 	struct omci_table *table;
+ 	unsigned int i = 0;
+ 	u32 key;
+@@ -153,12 +167,12 @@ int omci_table_set_row(struct omci_agent *agent, u16 class_id, u16 entity_id,
+ 		return 0;
+ 	}
+ 
+-	key = omci_table_key(class_id, row, op);
++	key = omci_table_key(class_id, index, row, op);
+ 	if (op == OMCI_TABLE_DELETE) {
+ 		while (i < table->rows) {
+ 			u8 *entry = omci_table_row(table, i);
+ 
+-			if (omci_table_key(class_id, entry, op) != key) {
++			if (omci_table_key(class_id, index, entry, op) != key) {
+ 				i++;
+ 				continue;
+ 			}
+@@ -170,10 +184,10 @@ int omci_table_set_row(struct omci_agent *agent, u16 class_id, u16 entity_id,
+ 	}
+ 
+ 	while (i < table->rows &&
+-	       omci_table_key(class_id, omci_table_row(table, i), op) < key)
++	       omci_table_key(class_id, index, omci_table_row(table, i), op) < key)
+ 		i++;
+ 	if (i == table->rows ||
+-	    omci_table_key(class_id, omci_table_row(table, i), op) != key) {
++	    omci_table_key(class_id, index, omci_table_row(table, i), op) != key) {
+ 		if (table->rows == OMCI_TABLE_MAX_ROWS)
+ 			return -ENOSPC;
+ 		memmove(omci_table_row(table, i + 1), omci_table_row(table, i),

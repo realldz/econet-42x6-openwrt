@@ -1,0 +1,4 @@
+# Addresses of the IP host that the OLT manages, filled in by omci-iphost
+set omci_host { type ipv4_addr; }
+set omci_ping { type ipv4_addr; }
+set omci_trace { type ipv4_addr; }

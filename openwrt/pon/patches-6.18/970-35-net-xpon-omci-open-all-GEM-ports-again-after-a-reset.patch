@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:37:43 +0700
+Subject: [PATCH] net: xpon: omci: open all GEM ports again after a reset of
+ the MAC
+
+After a loss of light the MAC is reset and forgets its GEM ports. The services
+bring theirs back when the OLT assigns the Alloc-IDs again, but GEM ports
+without one, such as those of multicast, stayed closed until the OLT provisioned
+the ONU anew, which it does not do if the MIB has not changed. IPTV was gone
+after the first fibre pull. Write these GEM ports as well.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ net/xpon/omci/agent.c     | 28 ++++++++++++++++++++++++++++
+ net/xpon/omci/omci_test.c | 10 ++++++++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/net/xpon/omci/agent.c b/net/xpon/omci/agent.c
+index bf2c3fa..e21ff13 100644
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -5230,6 +5230,33 @@ int omci_agent_mib_next(struct omci_device *odev, u32 index,
+ 	return ret;
+ }
+ 
++/*
++ * The MAC forgets its GEM ports when it is reset. Services bring theirs back,
++ * the others, such as those of multicast, have to be opened again here.
++ */
++static void omci_agent_restore_gem_ports_locked(struct omci_device *odev)
++{
++	struct omci_agent *agent = &odev->agent;
++	struct omci_service_state *state;
++	struct omci_mib_object *object;
++	unsigned long index, i;
++
++	xa_for_each(&agent->mib, index, object) {
++		bool served = false;
++
++		if (object->class_id != OMCI_CLASS_GEM_PORT_CTP ||
++		    !omci_mib_object_active(agent, object))
++			continue;
++		xa_for_each(&agent->services, i, state)
++			if (state->config.gem_port_id ==
++			    get_unaligned_be16(object->data))
++				served = true;
++		if (!served)
++			omci_agent_hw_update(odev, object, OMCI_MSG_TYPE_CREATE,
++					     NULL);
++	}
++}
++
+ int omci_device_reconcile_services(struct omci_device *odev)
+ {
+ 	struct omci_agent *agent;
+@@ -5241,6 +5268,7 @@ int omci_device_reconcile_services(struct omci_device *odev)
+ 	agent = &odev->agent;
+ 	mutex_lock(&agent->lock);
+ 	ret = omci_agent_reconcile_services_locked(odev);
++	omci_agent_restore_gem_ports_locked(odev);
+ 	mutex_unlock(&agent->lock);
+ 
+ 	return ret;
+diff --git a/net/xpon/omci/omci_test.c b/net/xpon/omci/omci_test.c
+index 074a2b9..22a30ad 100644
+--- a/net/xpon/omci/omci_test.c
++++ b/net/xpon/omci/omci_test.c
+@@ -50,6 +50,7 @@ struct omci_test {
+ 	u16 gem_read;
+ 	struct omci_telemetry telemetry;
+ 	struct omci_service_config services[TEST_MAX_SERVICES];
++	DECLARE_BITMAP(gems, 4096);
+ };
+ 
+ struct reply {
+@@ -79,6 +80,10 @@ static int test_set_gem_port(struct omci_device *odev, u16 entity_id,
+ 			     u16 gem_port_id, u16 tcont_entity_id, u8 direction,
+ 			     bool valid, bool encrypted)
+ {
++	struct omci_test *t = omci_device_priv(odev);
++
++	if (gem_port_id < 4096)
++		__assign_bit(gem_port_id, t->gems, valid);
+ 	return 0;
+ }
+ 
+@@ -885,6 +890,11 @@ static void test_multicast_gem(struct kunit *test)
+ 				     0x13, port, sizeof(port)), OK);
+ 	KUNIT_EXPECT_NOT_NULL(test, find_service(t, 500));
+ 	KUNIT_EXPECT_NULL(test, find_service(t, 600));
++
++	/* The MAC was reset, and the ONU is back in O5. */
++	bitmap_zero(t->gems, 4096);
++	omci_device_reconcile_services(t->odev);
++	KUNIT_EXPECT_TRUE(test, test_bit(600, t->gems));
+ }
+ 
+ /* ---- Anything at all ---- */

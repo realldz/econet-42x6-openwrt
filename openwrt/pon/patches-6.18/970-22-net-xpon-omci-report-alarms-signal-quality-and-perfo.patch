@@ -1,0 +1,1674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:45:42 +0700
+Subject: [PATCH] net: xpon: omci: report alarms, signal quality and
+ performance counters
+
+Keep an alarm bit map per entity and tell the OLT once a second what
+changed, unless the entity is under alarm reporting control. Raise SF and
+SD of ANI-G from the BIP counter and the power alarms from the optical
+frontend. Answer Get all alarms with a snapshot.
+
+Collect the FEC and GEM port history data from the hardware in intervals
+of 15 minutes, with threshold alerts for FEC. Counters without a source
+are reported as unsupported instead of 0. Synchronize time starts the
+intervals again.
+
+The MAC needs an index of the valid GEM ports for the counters per port;
+keep it up to date.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ .../net/ethernet/airoha/airoha_gpon_omci.c    |  21 +
+ .../net/ethernet/airoha/airoha_gpon_omci.h    |   6 +
+ drivers/net/ethernet/airoha/airoha_xpon.c     | 112 +++-
+ drivers/net/ethernet/airoha/airoha_xpon.h     |  18 +
+ include/net/xpon/omci.h                       |  42 ++
+ net/xpon/omci/Makefile                        |   2 +-
+ net/xpon/omci/agent.c                         | 166 ++++--
+ net/xpon/omci/alarm.c                         | 498 ++++++++++++++++++
+ net/xpon/omci/internal.h                      |  77 +++
+ net/xpon/omci/me.c                            |   4 +-
+ net/xpon/omci/pm.c                            | 308 +++++++++++
+ 11 files changed, 1198 insertions(+), 56 deletions(-)
+ create mode 100644 net/xpon/omci/alarm.c
+ create mode 100644 net/xpon/omci/pm.c
+
+diff --git a/drivers/net/ethernet/airoha/airoha_gpon_omci.c b/drivers/net/ethernet/airoha/airoha_gpon_omci.c
+index d47ca37..b66f779 100644
+--- a/drivers/net/ethernet/airoha/airoha_gpon_omci.c
++++ b/drivers/net/ethernet/airoha/airoha_gpon_omci.c
+@@ -111,6 +111,25 @@ static int airoha_gpon_omci_get_telemetry(struct omci_device *odev,
+ 	return airoha_gpon_omci_hw_get_telemetry(omci->hw_priv, telemetry);
+ }
+ 
++static int
++airoha_gpon_omci_get_link_counters(struct omci_device *odev,
++				   struct omci_link_counters *counters)
++{
++	struct airoha_gpon_omci *omci = omci_device_priv(odev);
++
++	return airoha_gpon_omci_hw_get_link_counters(omci->hw_priv, counters);
++}
++
++static int
++airoha_gpon_omci_get_gem_counters(struct omci_device *odev, u16 gem_port_id,
++				  struct omci_gem_counters *counters)
++{
++	struct airoha_gpon_omci *omci = omci_device_priv(odev);
++
++	return airoha_gpon_omci_hw_get_gem_counters(omci->hw_priv, gem_port_id,
++						    counters);
++}
++
+ static int
+ airoha_gpon_omci_set_olt_profile(struct omci_device *odev,
+ 				 const struct omci_olt_profile_state *state)
+@@ -148,6 +167,8 @@ static const struct omci_device_ops airoha_gpon_omci_ops = {
+ 	.replace_service = airoha_gpon_omci_replace_service,
+ 	.delete_service = airoha_gpon_omci_delete_service,
+ 	.get_telemetry = airoha_gpon_omci_get_telemetry,
++	.get_link_counters = airoha_gpon_omci_get_link_counters,
++	.get_gem_counters = airoha_gpon_omci_get_gem_counters,
+ 	.set_olt_profile = airoha_gpon_omci_set_olt_profile,
+ 	.set_operational = airoha_gpon_omci_set_operational,
+ 	.config_changed = airoha_gpon_omci_config_changed,
+diff --git a/drivers/net/ethernet/airoha/airoha_gpon_omci.h b/drivers/net/ethernet/airoha/airoha_gpon_omci.h
+index a1c76db..809933a 100644
+--- a/drivers/net/ethernet/airoha/airoha_gpon_omci.h
++++ b/drivers/net/ethernet/airoha/airoha_gpon_omci.h
+@@ -10,6 +10,8 @@ struct omci_device;
+ struct omci_identity;
+ struct omci_ani_topology;
+ struct omci_telemetry;
++struct omci_link_counters;
++struct omci_gem_counters;
+ struct omci_olt_profile_state;
+ struct omci_service_config;
+ struct sk_buff;
+@@ -54,6 +56,10 @@ int airoha_gpon_omci_hw_replace_service(void *hw_priv,
+ int airoha_gpon_omci_hw_delete_service(void *hw_priv, u32 cookie);
+ int airoha_gpon_omci_hw_get_telemetry(void *hw_priv,
+ 				      struct omci_telemetry *telemetry);
++int airoha_gpon_omci_hw_get_link_counters(void *hw_priv,
++					  struct omci_link_counters *counters);
++int airoha_gpon_omci_hw_get_gem_counters(void *hw_priv, u16 gem_port_id,
++					 struct omci_gem_counters *counters);
+ int airoha_gpon_omci_hw_set_olt_profile(void *hw_priv,
+ 					const struct omci_olt_profile_state *state);
+ void airoha_gpon_omci_hw_set_operational(void *hw_priv, bool operational);
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index bfd04a7..6b05252 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1128,6 +1128,54 @@ static int gpon_read_gem_port_hw(struct xpon_priv *priv, u16 gem_port_id,
+ 	return 0;
+ }
+ 
++/*
++ * The MAC keeps counters only for valid GEM ports, packed one after another. It
++ * finds those of a port from the number of valid ports below its group of 16.
++ */
++static void gpon_update_gem_mib_index(struct xpon_priv *priv, u16 gem_port_id,
++				      bool valid)
++{
++	unsigned int group = gem_port_id / MIB_GEMS_PER_GROUP;
++
++	mutex_lock(&priv->gem_mib_lock);
++	if (test_bit(gem_port_id, priv->valid_gems) == valid)
++		goto unlock;
++	__assign_bit(gem_port_id, priv->valid_gems, valid);
++	if (priv->match_data->version != airoha_en7523)
++		goto unlock;
++
++	while (++group < GPON_MAX_GEM_ID / MIB_GEMS_PER_GROUP) {
++		unsigned int start = bitmap_weight(priv->valid_gems,
++						   group * MIB_GEMS_PER_GROUP);
++
++		gpon_write(priv, GPON_MIB_IDX_CTRL, MIB_IDX_WRITE |
++			   FIELD_PREP(MIB_IDX_GROUP_MASK, group) |
++			   FIELD_PREP(MIB_IDX_START_MASK, start));
++		if (gpon_wait_bits(priv, GPON_MIB_IDX_STS, MIB_IDX_DONE,
++				   GPON_CMD_TIMEOUT_US)) {
++			dev_warn_once(priv->dev,
++				      "GPON: the counters per GEM port may be wrong\n");
++			break;
++		}
++	}
++unlock:
++	mutex_unlock(&priv->gem_mib_lock);
++}
++
++static int gpon_read_gem_mib(struct xpon_priv *priv, u16 gem_port_id, u8 type,
++			     u64 *value)
++{
++	gpon_write(priv, GPON_MIB_CTRL_STS, FIELD_PREP(MIB_TYPE_MASK, type) |
++		   FIELD_PREP(MIB_GEM_ID_MASK, gem_port_id));
++	if (gpon_wait_bits(priv, GPON_MIB_CTRL_STS, MIB_CMD_DONE,
++			   GPON_CMD_TIMEOUT_US))
++		return -ETIMEDOUT;
++	*value = (u64)gpon_read(priv, GPON_MIB_RDATA_H32) << 32 |
++		 gpon_read(priv, GPON_MIB_RDATA_L32);
++
++	return 0;
++}
++
+ static int gpon_set_gem_port_hw(struct xpon_priv *priv, u16 gem_port_id,
+ 				bool valid, bool encrypted)
+ {
+@@ -1161,8 +1209,10 @@ static int gpon_set_gem_port_hw(struct xpon_priv *priv, u16 gem_port_id,
+ 		ret = gpon_read_gem_port_hw(priv, gem_port_id,
+ 					    &read_valid, &read_encrypted);
+ 		if (!ret && read_valid == valid &&
+-		    read_encrypted == (valid && encrypted))
++		    read_encrypted == (valid && encrypted)) {
++			gpon_update_gem_mib_index(priv, gem_port_id, valid);
+ 			return 0;
++		}
+ 
+ 		usleep_range(10, 20);
+ 	}
+@@ -2485,6 +2535,63 @@ int airoha_gpon_omci_hw_get_telemetry(void *hw_priv,
+ 	return 0;
+ }
+ 
++int airoha_gpon_omci_hw_get_link_counters(void *hw_priv,
++					  struct omci_link_counters *counters)
++{
++	struct airoha_xpon_phy_gpon_counters phy = {};
++	struct xpon_priv *priv = hw_priv;
++	unsigned long flags;
++
++	memset(counters, 0, sizeof(*counters));
++	spin_lock_irqsave(&priv->bip_lock, flags);
++	counters->bip_valid = priv->bip_active && priv->bip_valid;
++	counters->bip_errors = priv->bip_total;
++	spin_unlock_irqrestore(&priv->bip_lock, flags);
++
++	if (!airoha_xpon_phy_get_gpon_counters(priv->phy, &phy)) {
++		counters->fec_codewords = phy.fec_codewords;
++		counters->fec_corrected_bytes = phy.fec_corrected_bytes;
++		counters->fec_corrected_codewords = phy.fec_corrected_codewords;
++		counters->fec_uncorrectable_codewords =
++			phy.fec_uncorrectable_codewords;
++		counters->fec_seconds = phy.fec_seconds;
++		counters->fec_valid = true;
++	}
++
++	return counters->bip_valid || counters->fec_valid ? 0 : -ENODATA;
++}
++
++int airoha_gpon_omci_hw_get_gem_counters(void *hw_priv, u16 gem_port_id,
++					 struct omci_gem_counters *counters)
++{
++	struct xpon_priv *priv = hw_priv;
++	int ret = -ENODATA;
++
++	if (gem_port_id >= GPON_MAX_GEM_ID)
++		return -EINVAL;
++	if (priv->match_data->version != airoha_en7523)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&priv->gem_mib_lock);
++	if (!READ_ONCE(priv->mac_enabled) ||
++	    !test_bit(gem_port_id, priv->valid_gems))
++		goto unlock;
++	ret = gpon_read_gem_mib(priv, gem_port_id, MIB_RX_FRAMES,
++				&counters->rx_frames);
++	if (!ret)
++		ret = gpon_read_gem_mib(priv, gem_port_id, MIB_RX_BYTES,
++					&counters->rx_bytes);
++	if (!ret)
++		ret = gpon_read_gem_mib(priv, gem_port_id, MIB_TX_FRAMES,
++					&counters->tx_frames);
++	if (!ret)
++		ret = gpon_read_gem_mib(priv, gem_port_id, MIB_TX_BYTES,
++					&counters->tx_bytes);
++unlock:
++	mutex_unlock(&priv->gem_mib_lock);
++	return ret;
++}
++
+ /* Forward declaration needed by gpon_disable */
+ static void gpon_disable(struct xpon_priv *priv);
+ 
+@@ -3084,6 +3191,7 @@ reset_session:
+ 	priv->omci_operational = false;
+ 	bitmap_zero(priv->service_gems, GPON_MAX_GEM_ID);
+ 	bitmap_zero(priv->encrypted_gems, GPON_MAX_GEM_ID);
++	bitmap_zero(priv->valid_gems, GPON_MAX_GEM_ID);
+ 	priv->omcc_gem_port_id = U16_MAX;
+ 	mutex_unlock(&priv->link_state_lock);
+ 	gpon_refresh_netdev_link(priv, true);
+@@ -4731,6 +4839,7 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 	mutex_init(&priv->link_state_lock);
+ 	bitmap_zero(priv->service_gems, GPON_MAX_GEM_ID);
+ 	bitmap_zero(priv->encrypted_gems, GPON_MAX_GEM_ID);
++	bitmap_zero(priv->valid_gems, GPON_MAX_GEM_ID);
+ 	priv->omcc_gem_port_id = U16_MAX;
+ 	memset(priv->tcont_alloc_id, 0xff, sizeof(priv->tcont_alloc_id));
+ 	memset(priv->tcont_entity_id, 0xff, sizeof(priv->tcont_entity_id));
+@@ -4759,6 +4868,7 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 	priv->ber_interval_ms = 1000;
+ 	spin_lock_init(&priv->ploam_tx_lock);
+ 	spin_lock_init(&priv->bip_lock);
++	mutex_init(&priv->gem_mib_lock);
+ 	timer_setup(&priv->ber_timer, gpon_ber_timer_fn, 0);
+ 
+ 	priv->ploam = ploam_alloc(&gpon_ploam_ops, priv, priv->hw_sn,
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index a88273a..2bf9e7f 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -132,6 +132,21 @@ struct airoha_xpon_match_data {
+ #define GPON_MIB_RDATA_L32	0x124
+ #define GPON_MIB_RDATA_H32	0x128
+ #define GPON_MIB_TBL_INIT	0x134
++/* Where the counters of each group of 16 GEM port IDs start */
++#define GPON_MIB_IDX_CTRL	0x140
++#define GPON_MIB_IDX_STS	0x144
++#define MIB_CMD_DONE		BIT(30)
++#define MIB_TYPE_MASK		GENMASK(18, 16)
++#define MIB_RX_FRAMES		0
++#define MIB_RX_BYTES		1
++#define MIB_TX_FRAMES		2
++#define MIB_TX_BYTES		3
++#define MIB_GEM_ID_MASK		GENMASK(11, 0)
++#define MIB_IDX_WRITE		BIT(31)
++#define MIB_IDX_GROUP_MASK	GENMASK(23, 16)
++#define MIB_IDX_START_MASK	GENMASK(8, 0)
++#define MIB_IDX_DONE		BIT(31)
++#define MIB_GEMS_PER_GROUP	16
+ /* GPON/PSE memory-bus interface control */
+ #define GPON_MBI_MPI_STOP	0x160
+ /* EN7523 GPON debug and timing registers */
+@@ -518,6 +533,9 @@ struct xpon_priv {
+ 	DECLARE_BITMAP(service_gems, GPON_MAX_GEM_ID);
+ 	/* GEM ports the OLT made encrypted with Encrypted_Port-ID (PLOAM) */
+ 	DECLARE_BITMAP(encrypted_gems, GPON_MAX_GEM_ID);
++	/* Serializes the counters per GEM port and the index they need. */
++	struct mutex gem_mib_lock;
++	DECLARE_BITMAP(valid_gems, GPON_MAX_GEM_ID);
+ 	/* Active OMCC GEM port ID, or U16_MAX when unconfigured. */
+ 	u16			omcc_gem_port_id;
+ 	bool			gpon_o5;
+diff --git a/include/net/xpon/omci.h b/include/net/xpon/omci.h
+index 7f38d9b..9290a63 100644
+--- a/include/net/xpon/omci.h
++++ b/include/net/xpon/omci.h
+@@ -219,6 +219,42 @@ struct omci_telemetry {
+ 	u8 upstream_fec;
+ };
+ 
++/**
++ * struct omci_link_counters - downstream quality since the hardware started
++ * @bip_errors: BIP-8 errors, never counts back
++ * @fec_codewords: FEC codewords received
++ * @fec_corrected_bytes: bytes corrected
++ * @fec_corrected_codewords: codewords with corrected bytes
++ * @fec_uncorrectable_codewords: codewords beyond repair
++ * @fec_seconds: seconds with a codeword beyond repair
++ * @bip_valid: @bip_errors is counted
++ * @fec_valid: the FEC counters are counted
++ */
++struct omci_link_counters {
++	u64 bip_errors;
++	u32 fec_codewords;
++	u32 fec_corrected_bytes;
++	u32 fec_corrected_codewords;
++	u32 fec_uncorrectable_codewords;
++	u32 fec_seconds;
++	bool bip_valid;
++	bool fec_valid;
++};
++
++/**
++ * struct omci_gem_counters - traffic of one GEM port
++ * @tx_frames: GEM frames sent
++ * @rx_frames: GEM frames received
++ * @tx_bytes: payload bytes sent
++ * @rx_bytes: payload bytes received
++ */
++struct omci_gem_counters {
++	u64 tx_frames;
++	u64 rx_frames;
++	u64 tx_bytes;
++	u64 rx_bytes;
++};
++
+ /**
+  * struct omci_ani_topology - pre-existing upstream traffic resources
+  * @tcont_base: first T-CONT managed entity ID
+@@ -302,6 +338,8 @@ struct omci_ani_topology {
+  * @replace_service: atomically add or replace a normalized upstream service
+  * @delete_service: remove a normalized upstream service by cookie
+  * @get_telemetry: refresh PON FEC and optical telemetry
++ * @get_link_counters: read the BIP and FEC counters
++ * @get_gem_counters: read the counters of a GEM port
+  * @set_olt_profile: apply a resolved OLT interoperability profile
+  * @set_operational: report whether the in-kernel OMCI agent is operational
+  * @config_changed: report a normalized runtime OMCI configuration change
+@@ -324,6 +362,10 @@ struct omci_device_ops {
+ 	int (*delete_service)(struct omci_device *odev, u32 cookie);
+ 	int (*get_telemetry)(struct omci_device *odev,
+ 			     struct omci_telemetry *telemetry);
++	int (*get_link_counters)(struct omci_device *odev,
++				 struct omci_link_counters *counters);
++	int (*get_gem_counters)(struct omci_device *odev, u16 gem_port_id,
++				struct omci_gem_counters *counters);
+ 	int (*set_olt_profile)(struct omci_device *odev,
+ 			       const struct omci_olt_profile_state *state);
+ 	void (*set_operational)(struct omci_device *odev, bool operational);
+diff --git a/net/xpon/omci/Makefile b/net/xpon/omci/Makefile
+index 0a0b1ab..67515d8 100644
+--- a/net/xpon/omci/Makefile
++++ b/net/xpon/omci/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_XPON_OMCI) += omci.o
+-omci-y := core.o agent.o me.o table.o wire.o identity.o profiles.o sysfs.o
++omci-y := core.o agent.o me.o table.o alarm.o pm.o wire.o identity.o profiles.o sysfs.o
+diff --git a/net/xpon/omci/agent.c b/net/xpon/omci/agent.c
+index 40123dd..cc076f3 100644
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -27,29 +27,6 @@
+ #include "me.h"
+ #include "wire.h"
+ 
+-#define OMCI_MSG_TYPE_CREATE		4
+-#define OMCI_MSG_TYPE_DELETE		6
+-#define OMCI_MSG_TYPE_SET		8
+-#define OMCI_MSG_TYPE_GET		9
+-#define OMCI_MSG_TYPE_GET_ALL_ALARMS	11
+-#define OMCI_MSG_TYPE_GET_ALL_ALARMS_NEXT 12
+-#define OMCI_MSG_TYPE_MIB_UPLOAD	13
+-#define OMCI_MSG_TYPE_MIB_UPLOAD_NEXT	14
+-#define OMCI_MSG_TYPE_MIB_RESET	15
+-#define OMCI_MSG_TYPE_ALARM_NOTIFICATION 16
+-#define OMCI_MSG_TYPE_TEST		18
+-#define OMCI_MSG_TYPE_START_SW_DOWNLOAD 19
+-#define OMCI_MSG_TYPE_DOWNLOAD_SECTION	20
+-#define OMCI_MSG_TYPE_END_SW_DOWNLOAD	21
+-#define OMCI_MSG_TYPE_ACTIVATE_SW	22
+-#define OMCI_MSG_TYPE_COMMIT_SW	23
+-#define OMCI_MSG_TYPE_SYNC_TIME	24
+-#define OMCI_MSG_TYPE_REBOOT		25
+-#define OMCI_MSG_TYPE_GET_NEXT		26
+-#define OMCI_MSG_TYPE_TEST_RESULT	27
+-#define OMCI_MSG_TYPE_GET_CURRENT_DATA	28
+-#define OMCI_MSG_TYPE_SET_TABLE	29
+-
+ #define OMCI_RESULT_SUCCESS		0
+ #define OMCI_RESULT_PROCESSING_ERROR	1
+ #define OMCI_RESULT_NOT_SUPPORTED	2
+@@ -158,10 +135,7 @@ static bool omci_agent_result_can_be_faked(u8 result)
+ #define OMCI_ATTRIBUTE_FORMAT_TABLE		7
+ 
+ #define OMCI_ONU_G_DYING_GASP_ALARM	7
+-#define OMCI_ALARM_BITMAP_LEN		28
+-#define OMCI_ALARM_SEQUENCE_OFFSET	39
+ 
+-#define OMCI_ANI_G_ENTITY_ID		0x8001
+ #define OMCI_ETHERNET_SLOT		0x01
+ #define OMCI_VEIP_SLOT			0x0a
+ #define OMCI_GPON_SLOT			0x80
+@@ -175,8 +149,6 @@ static bool omci_agent_result_can_be_faked(u8 result)
+ #define OMCI_ANI_G_RESPONSE_TIME_NS	35000
+ #define OMCI_ANI_G_SF_DEFAULT		5
+ #define OMCI_ANI_G_SD_DEFAULT		9
+-#define OMCI_ANI_G_RX_OWN_POLICY	0xff
+-#define OMCI_ANI_G_TX_OWN_POLICY	0x81
+ #define OMCI_ANI_G_RX_LEVEL_MASK	0x0040
+ #define OMCI_ANI_G_TX_LEVEL_MASK	0x0004
+ #define OMCI_ANI_G_OPTICAL_LEVEL_MASK	(OMCI_ANI_G_RX_LEVEL_MASK | \
+@@ -472,6 +444,12 @@ omci_mib_lookup(struct omci_agent *agent, u16 class_id, u16 entity_id)
+ 	return object;
+ }
+ 
++struct omci_mib_object *omci_mib_find(struct omci_agent *agent, u16 class_id,
++				      u16 entity_id)
++{
++	return omci_mib_lookup(agent, class_id, entity_id);
++}
++
+ static void omci_agent_set_mib_sync_locked(struct omci_agent *agent, u8 sync)
+ {
+ 	struct omci_mib_object *object;
+@@ -1465,6 +1443,8 @@ int omci_agent_init(struct omci_device *odev)
+ 	xa_init(&agent->mib);
+ 	xa_init(&agent->services);
+ 	INIT_LIST_HEAD(&agent->tables);
++	omci_pm_init(agent);
++	omci_alarm_init(agent);
+ 	agent->enabled = true;
+ 	agent->permissive = false;
+ 	agent->fake_omci = false;
+@@ -1511,6 +1491,8 @@ int omci_agent_init(struct omci_device *odev)
+ 	if (!ret)
+ 		ret = omci_agent_profile_refresh_locked(odev, NULL, NULL);
+ 	mutex_unlock(&agent->lock);
++	if (!ret)
++		schedule_delayed_work(&agent->monitor_work, HZ);
+ 	return ret;
+ }
+ 
+@@ -1521,11 +1503,14 @@ void omci_agent_cleanup(struct omci_device *odev)
+ 	unsigned long index;
+ 
+ 	cancel_delayed_work_sync(&agent->reboot_work);
++	cancel_delayed_work_sync(&agent->monitor_work);
+ 	mutex_lock(&agent->lock);
+ 	omci_agent_reset_duplicate_locked(agent);
+ 	omci_agent_reset_table_snapshot_locked(agent);
+ 	omci_agent_reset_upload_locked(agent);
+ 	omci_table_delete_all(agent);
++	omci_pm_delete_all(agent);
++	omci_alarm_delete_all(agent);
+ 	omci_agent_clear_services_locked(odev);
+ 	xa_for_each(&agent->mib, index, object) {
+ 		xa_erase(&agent->mib, index);
+@@ -2318,6 +2303,8 @@ static int omci_agent_mib_reset_locked(struct omci_device *odev, bool all,
+ 
+ 	omci_agent_reset_table_snapshot_locked(agent);
+ 	omci_table_delete_all(agent);
++	omci_pm_delete_all(agent);
++	omci_alarm_delete_all(agent);
+ 	reset_ret = omci_agent_clear_services_locked(odev);
+ 
+ 	if (all) {
+@@ -3055,6 +3042,8 @@ static void omci_mib_delete_object_locked(struct omci_agent *agent,
+ {
+ 	kfree(xa_erase(&agent->mib, omci_mib_key(class_id, entity_id)));
+ 	omci_table_delete(agent, class_id, entity_id);
++	omci_pm_delete(agent, class_id, entity_id);
++	omci_alarm_delete(agent, class_id, entity_id);
+ }
+ 
+ static void omci_mib_delete_children_locked(struct omci_agent *agent,
+@@ -3165,7 +3154,9 @@ static u8 omci_agent_create_locked(struct omci_device *odev,
+ 		goto rollback;
+ 	}
+ 	stored = omci_mib_lookup(agent, class_id, entity_id);
+-	if (omci_mib_create_children_locked(agent, object)) {
++	if (omci_mib_create_children_locked(agent, object) ||
++	    (desc && desc->flags & OMCI_ME_F_PM &&
++	     omci_pm_create(odev, class_id, entity_id))) {
+ 		result = OMCI_RESULT_DEVICE_BUSY;
+ 		goto rollback;
+ 	}
+@@ -3285,6 +3276,7 @@ static u8 omci_agent_set_locked(struct omci_device *odev, u16 class_id,
+ 	if (desc)
+ 		tables = applied & omci_me_table_mask(desc);
+ 	omci_mib_parse(object, applied);
++	omci_alarm_restart_arc(agent, object, applied);
+ 
+ 	/* These rows select services, so they come before the services. */
+ 	if (tables && class_id == OMCI_CLASS_EXTENDED_VLAN) {
+@@ -3461,7 +3453,7 @@ static s16 omci_power_nw_to_0p002_db(u32 power_nw, s32 offset)
+ 	return clamp_t(s64, value, -32768, 32767);
+ }
+ 
+-static s16 omci_power_nw_to_ani_g_level(u32 power_nw)
++s16 omci_power_nw_to_ani_g_level(u32 power_nw)
+ {
+ 	return omci_power_nw_to_0p002_db(power_nw,
+ 					 OMCI_NW_TO_DBM_0P002_OFFSET);
+@@ -3664,14 +3656,14 @@ static u8 omci_agent_encode_get_locked(struct omci_agent *agent,
+ }
+ 
+ static u8 omci_agent_get_locked(struct omci_device *odev, u16 class_id,
+-				u16 entity_id, const u8 *content,
++				u16 entity_id, u8 action, const u8 *content,
+ 				size_t content_len, u8 *response_content,
+ 				size_t response_capacity, size_t *response_len,
+ 				struct omci_attr_masks *bad)
+ {
+ 	struct omci_agent *agent = &odev->agent;
+ 	const struct omci_me_desc *desc;
+-	struct omci_mib_object *missing = NULL;
++	struct omci_mib_object *temporary = NULL;
+ 	struct omci_mib_object *object;
+ 	size_t len;
+ 	u16 mask;
+@@ -3682,7 +3674,7 @@ static u8 omci_agent_get_locked(struct omci_device *odev, u16 class_id,
+ 	mask = get_unaligned_be16(content);
+ 	if (!omci_me_active(agent, class_id))
+ 		return OMCI_RESULT_UNKNOWN_ME;
+-	if (!omci_me_action_allowed(agent, class_id, OMCI_MSG_TYPE_GET))
++	if (!omci_me_action_allowed(agent, class_id, action))
+ 		return OMCI_RESULT_NOT_SUPPORTED;
+ 	if (class_id == OMCI_CLASS_OMCI)
+ 		return omci_agent_get_omci_table_locked(odev, entity_id, mask,
+@@ -3702,12 +3694,18 @@ static u8 omci_agent_get_locked(struct omci_device *odev, u16 class_id,
+ 		if (!agent->permissive && !agent->fake_omci)
+ 			return OMCI_RESULT_UNKNOWN_INSTANCE;
+ 		/* Not stored, or the OLT could not create it afterwards. */
+-		missing = kzalloc(sizeof(*missing), GFP_KERNEL);
+-		if (!missing)
++		temporary = kzalloc(sizeof(*temporary), GFP_KERNEL);
++		if (!temporary)
++			return OMCI_RESULT_DEVICE_BUSY;
++		temporary->class_id = class_id;
++		temporary->entity_id = entity_id;
++		object = temporary;
++	} else if (action == OMCI_MSG_TYPE_GET_CURRENT_DATA) {
++		temporary = kmemdup(object, sizeof(*object), GFP_KERNEL);
++		if (!temporary)
+ 			return OMCI_RESULT_DEVICE_BUSY;
+-		missing->class_id = class_id;
+-		missing->entity_id = entity_id;
+-		object = missing;
++		object = temporary;
++		omci_pm_current(odev, object);
+ 	}
+ 
+ 	memset(response_content, 0, response_capacity);
+@@ -3729,6 +3727,13 @@ static u8 omci_agent_get_locked(struct omci_device *odev, u16 class_id,
+ 		goto out;
+ 	}
+ 
++	/* A counter that nothing counts is not 0. */
++	if (desc->flags & OMCI_ME_F_PM) {
++		bad->unknown = mask & GENMASK(13, 0) &
++			       ~omci_pm_counters(odev, class_id);
++		mask &= ~bad->unknown;
++	}
++
+ 	switch (class_id) {
+ 	case OMCI_CLASS_NOKIA_OPTICAL_SUPERVISION:
+ 		if (omci_agent_refresh_nokia_optical(odev, object)) {
+@@ -3757,7 +3762,7 @@ static u8 omci_agent_get_locked(struct omci_device *odev, u16 class_id,
+ 					      response_capacity, response_len,
+ 					      bad);
+ out:
+-	kfree(missing);
++	kfree(temporary);
+ 	return result;
+ }
+ 
+@@ -3958,6 +3963,40 @@ static u8 omci_agent_reboot_locked(struct omci_device *odev, u16 class_id,
+ 	return OMCI_RESULT_SUCCESS;
+ }
+ 
++/* The time of day only says how far into a quarter of an hour it is. */
++static void omci_agent_synchronize_time(struct omci_device *odev,
++					const u8 *data, size_t len)
++{
++	unsigned int elapsed = 0;
++
++	if (len >= 7 && memchr_inv(data, 0, 7))
++		elapsed = (data[5] % 15) * 60 + min_t(u8, data[6], 59);
++	omci_pm_synchronize(odev, elapsed);
++}
++
++static size_t omci_agent_alarms_next_locked(struct omci_agent *agent,
++					    u16 sequence, u8 *content,
++					    size_t per_message)
++{
++	size_t len = 0;
++	size_t i;
++
++	for (i = 0; i < per_message; i++) {
++		size_t index = sequence * per_message + i;
++		const u8 *entry;
++
++		if (index > U16_MAX)
++			break;
++		entry = omci_alarm_snapshot_entry(agent, index);
++		if (!entry)
++			break;
++		memcpy(content + len, entry, OMCI_ALARM_ENTRY_LEN);
++		len += OMCI_ALARM_ENTRY_LEN;
++	}
++
++	return len;
++}
++
+ static int
+ omci_agent_build_response_locked(struct omci_device *odev,
+ 				 const struct omci_wire_request *request,
+@@ -3974,6 +4013,7 @@ omci_agent_build_response_locked(struct omci_device *odev,
+ 	bool shadow_missing;
+ 	size_t room;
+ 	u16 sequence;
++	u16 count;
+ 	u8 result = OMCI_RESULT_SUCCESS;
+ 
+ 	if (capacity < OMCI_BASELINE_CONTENT_LEN)
+@@ -4032,7 +4072,7 @@ omci_agent_build_response_locked(struct omci_device *odev,
+ 					      OMCI_GET_VALUES) :
+ 				  OMCI_GET_BASELINE_ROOM;
+ 		*content_len = OMCI_GET_VALUES;
+-		result = omci_agent_get_locked(odev, class_id, entity_id,
++		result = omci_agent_get_locked(odev, class_id, entity_id, action,
+ 					      request->payload,
+ 					      request->payload_len, content,
+ 					      room, content_len, &bad);
+@@ -4075,14 +4115,21 @@ omci_agent_build_response_locked(struct omci_device *odev,
+ 		}
+ 		break;
+ 	case OMCI_MSG_TYPE_GET_ALL_ALARMS:
+-		if (capacity < 3)
+-			return -EMSGSIZE;
+-		content[0] = OMCI_RESULT_SUCCESS;
+-		put_unaligned_be16(0, content + 1);
+-		*content_len = 3;
++		if (omci_alarm_snapshot(agent, request->payload_len &&
++					request->payload[0] == 1, &count))
++			return -ENOMEM;
++		if (extended)
++			count = DIV_ROUND_UP(count, capacity /
++						    OMCI_ALARM_ENTRY_LEN);
++		put_unaligned_be16(count, content);
++		*content_len = 2;
+ 		break;
+ 	case OMCI_MSG_TYPE_GET_ALL_ALARMS_NEXT:
+-		content[0] = OMCI_RESULT_UNKNOWN_INSTANCE;
++		if (request->payload_len < 2)
++			return -EMSGSIZE;
++		*content_len = omci_agent_alarms_next_locked(
++			agent, get_unaligned_be16(request->payload), content,
++			extended ? capacity / OMCI_ALARM_ENTRY_LEN : 1);
+ 		break;
+ 	case OMCI_MSG_TYPE_MIB_UPLOAD:
+ 		if (capacity < 2)
+@@ -4111,8 +4158,24 @@ omci_agent_build_response_locked(struct omci_device *odev,
+ 						      request->payload_len);
+ 		break;
+ 	case OMCI_MSG_TYPE_SYNC_TIME:
+-	case OMCI_MSG_TYPE_TEST:
++		if ((class_id != OMCI_CLASS_ONU_G || entity_id) &&
++		    !agent->permissive && !agent->fake_omci) {
++			content[0] = OMCI_RESULT_NOT_SUPPORTED;
++			break;
++		}
++		omci_agent_synchronize_time(odev, request->payload,
++					    request->payload_len);
++		/* Only the interval was set, not the clock. */
+ 		content[0] = OMCI_RESULT_SUCCESS;
++		content[1] = 0;
++		*content_len = 2;
++		break;
++	case OMCI_MSG_TYPE_TEST:
++		if (class_id != OMCI_CLASS_ANI_G && !agent->permissive &&
++		    !agent->fake_omci)
++			content[0] = OMCI_RESULT_NOT_SUPPORTED;
++		else
++			content[0] = OMCI_RESULT_SUCCESS;
+ 		break;
+ 	case OMCI_MSG_TYPE_START_SW_DOWNLOAD:
+ 	case OMCI_MSG_TYPE_DOWNLOAD_SECTION:
+@@ -4333,11 +4396,8 @@ int omci_agent_send_dying_gasp(struct omci_device *odev)
+ 
+ 	mutex_lock(&agent->lock);
+ 	enabled = agent->enabled && agent->dying_gasp;
+-	if (enabled) {
+-		sequence = ++agent->alarm_sequence;
+-		if (!sequence)
+-			sequence = ++agent->alarm_sequence;
+-	}
++	if (enabled)
++		sequence = omci_alarm_next_sequence(agent);
+ 	mutex_unlock(&agent->lock);
+ 	if (!enabled)
+ 		return -EOPNOTSUPP;
+@@ -5033,6 +5093,8 @@ int omci_agent_mib_delete(struct omci_device *odev, u16 class_id,
+ 	}
+ 	omci_mib_delete_children_locked(agent, class_id, entity_id);
+ 	omci_table_delete(agent, class_id, entity_id);
++	omci_pm_delete(agent, class_id, entity_id);
++	omci_alarm_delete(agent, class_id, entity_id);
+ 	if (class_id == OMCI_CLASS_OLT_G)
+ 		ret = omci_agent_profile_refresh_locked(odev, NULL, NULL);
+ 	datapath = omci_agent_datapath_class(agent, class_id);
+diff --git a/net/xpon/omci/alarm.c b/net/xpon/omci/alarm.c
+new file mode 100644
+index 0000000..d6d7ba6
+--- /dev/null
++++ b/net/xpon/omci/alarm.c
+@@ -0,0 +1,498 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Alarms, threshold crossing alerts and what the ONU reports by itself
++ *
++ * Everything here runs from one work item, once a second. It keeps the alarm
++ * bit map of each managed entity next to the one the OLT was told last. A
++ * difference is sent once the OMCI channel is up and the entity is not under
++ * alarm reporting control (ITU-T G.988 A.1.4).
++ */
++
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/optical_frontend.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "internal.h"
++
++/* Alarm numbers of ANI-G. */
++#define OMCI_ANI_G_ALARM_LOW_RX		0
++#define OMCI_ANI_G_ALARM_HIGH_RX	1
++#define OMCI_ANI_G_ALARM_SF		2
++#define OMCI_ANI_G_ALARM_SD		3
++#define OMCI_ANI_G_ALARM_LOW_TX		4
++#define OMCI_ANI_G_ALARM_HIGH_TX	5
++#define OMCI_ANI_G_ALARM_BIAS		6
++
++/* Attributes of ANI-G and PPTP Ethernet UNI, counted from 0. */
++#define OMCI_ANI_G_SF			5
++#define OMCI_ANI_G_SD			6
++#define OMCI_ANI_G_ARC			7
++#define OMCI_ANI_G_LOWER_RX		10
++#define OMCI_ANI_G_UPPER_RX		11
++#define OMCI_ANI_G_LOWER_TX		14
++#define OMCI_ANI_G_UPPER_TX		15
++#define OMCI_PPTP_ETHERNET_ARC		12
++
++#define OMCI_ARC_NO_LIMIT		255
++
++/* Power in steps of 0.002 dB; class B+ receivers work from -28 to -8 dBm. */
++#define OMCI_DB(_db)			((_db) * 500)
++#define OMCI_RX_LOW_DEFAULT		OMCI_DB(-28)
++#define OMCI_RX_HIGH_DEFAULT		OMCI_DB(-8)
++#define OMCI_POWER_HYSTERESIS		OMCI_DB(1)
++
++/* Power is read over I2C and moves slowly. */
++#define OMCI_POWER_INTERVAL		5
++
++struct omci_alarm {
++	struct list_head list;
++	u16 class_id;
++	u16 entity_id;
++	u8 active[OMCI_ALARM_BITMAP_LEN];
++	u8 told[OMCI_ALARM_BITMAP_LEN];
++};
++
++/*
++ * BIP errors per 1000 seconds at a bit error ratio of 10^-n, from n = 3: a frame
++ * has 38880 bytes, there are 8000 a second and BIP-8 shows at most 4 of 8 bits
++ * wrong on average. 10^-3 and 10^-4 look the same.
++ */
++static const u32 omci_bip_errors[] = {
++	31200000, 31200000, 17296000, 2394000, 247800, 24870, 2488, 249, 25,
++};
++
++static struct omci_alarm *omci_alarm_find(struct omci_agent *agent,
++					  u16 class_id, u16 entity_id)
++{
++	struct omci_alarm *alarm;
++
++	list_for_each_entry(alarm, &agent->alarms, list)
++		if (alarm->class_id == class_id && alarm->entity_id == entity_id)
++			return alarm;
++
++	return NULL;
++}
++
++void omci_alarm_set(struct omci_agent *agent, u16 class_id, u16 entity_id,
++		    unsigned int number, bool active)
++{
++	struct omci_alarm *alarm = omci_alarm_find(agent, class_id, entity_id);
++	u8 bit = BIT(7 - number % 8);
++
++	if (!alarm) {
++		if (!active)
++			return;
++		alarm = kzalloc(sizeof(*alarm), GFP_KERNEL);
++		if (!alarm)
++			return;
++		alarm->class_id = class_id;
++		alarm->entity_id = entity_id;
++		list_add_tail(&alarm->list, &agent->alarms);
++	}
++	if (active)
++		alarm->active[number / 8] |= bit;
++	else
++		alarm->active[number / 8] &= ~bit;
++}
++
++static bool omci_alarm_get(struct omci_agent *agent, u16 class_id,
++			   u16 entity_id, unsigned int number)
++{
++	struct omci_alarm *alarm = omci_alarm_find(agent, class_id, entity_id);
++
++	return alarm && alarm->active[number / 8] & BIT(7 - number % 8);
++}
++
++void omci_alarm_delete(struct omci_agent *agent, u16 class_id, u16 entity_id)
++{
++	struct omci_alarm *alarm = omci_alarm_find(agent, class_id, entity_id);
++
++	if (alarm) {
++		list_del(&alarm->list);
++		kfree(alarm);
++	}
++}
++
++void omci_alarm_delete_all(struct omci_agent *agent)
++{
++	struct omci_alarm *alarm, *next;
++
++	list_for_each_entry_safe(alarm, next, &agent->alarms, list) {
++		list_del(&alarm->list);
++		kfree(alarm);
++	}
++	kfree(agent->alarm_snapshot);
++	agent->alarm_snapshot = NULL;
++	agent->alarm_snapshot_count = 0;
++}
++
++/* Where alarm reporting control is; the interval follows it. */
++static int omci_alarm_arc_offset(const struct omci_agent *agent, u16 class_id)
++{
++	unsigned int index;
++
++	switch (class_id) {
++	case OMCI_CLASS_ANI_G:
++		index = OMCI_ANI_G_ARC;
++		break;
++	case OMCI_CLASS_PPTP_ETHERNET_UNI:
++		index = OMCI_PPTP_ETHERNET_ARC;
++		break;
++	default:
++		return -1;
++	}
++
++	return omci_me_attr_offset(omci_me_lookup(agent, class_id), index);
++}
++
++/* The interval starts again when the OLT writes the control. */
++void omci_alarm_restart_arc(const struct omci_agent *agent,
++			    struct omci_mib_object *object, u16 mask)
++{
++	u16 bit;
++
++	switch (object->class_id) {
++	case OMCI_CLASS_ANI_G:
++		bit = OMCI_ATTR_MASK(OMCI_ANI_G_ARC);
++		break;
++	case OMCI_CLASS_PPTP_ETHERNET_UNI:
++		bit = OMCI_ATTR_MASK(OMCI_PPTP_ETHERNET_ARC);
++		break;
++	default:
++		return;
++	}
++	if (mask & (bit | bit >> 1))
++		object->arc_until = 0;
++}
++
++static bool omci_alarm_under_arc(struct omci_agent *agent, u16 class_id,
++				 u16 entity_id)
++{
++	int offset = omci_alarm_arc_offset(agent, class_id);
++	struct omci_mib_object *object;
++
++	if (offset < 0)
++		return false;
++	object = omci_mib_find(agent, class_id, entity_id);
++
++	return object && object->data[offset];
++}
++
++/* Contents of a Get all alarms response: how many of the next follow. */
++int omci_alarm_snapshot(struct omci_agent *agent, bool without_arc, u16 *count)
++{
++	struct omci_alarm *alarm;
++	unsigned int total = 0;
++	u8 *entry;
++
++	kfree(agent->alarm_snapshot);
++	agent->alarm_snapshot_count = 0;
++	list_for_each_entry(alarm, &agent->alarms, list)
++		total++;
++	entry = kcalloc(max(total, 1U), OMCI_ALARM_ENTRY_LEN, GFP_KERNEL);
++	agent->alarm_snapshot = entry;
++	if (!entry)
++		return -ENOMEM;
++
++	list_for_each_entry(alarm, &agent->alarms, list) {
++		if (without_arc && omci_alarm_under_arc(agent, alarm->class_id,
++							alarm->entity_id))
++			continue;
++		/* The OLT reads it from here on, no need to tell again. */
++		memcpy(alarm->told, alarm->active, sizeof(alarm->told));
++		if (!memchr_inv(alarm->active, 0, sizeof(alarm->active)))
++			continue;
++		put_unaligned_be16(alarm->class_id, entry);
++		put_unaligned_be16(alarm->entity_id, entry + 2);
++		memcpy(entry + 4, alarm->active, sizeof(alarm->active));
++		entry += OMCI_ALARM_ENTRY_LEN;
++		agent->alarm_snapshot_count++;
++	}
++	agent->alarm_snapshot_jiffies = jiffies;
++	agent->alarm_sequence = 0;
++	*count = agent->alarm_snapshot_count;
++
++	return 0;
++}
++
++const u8 *omci_alarm_snapshot_entry(struct omci_agent *agent, u16 index)
++{
++	if (!agent->alarm_snapshot || index >= agent->alarm_snapshot_count ||
++	    time_after(jiffies, agent->alarm_snapshot_jiffies +
++				OMCI_ALARM_SNAPSHOT_TIMEOUT))
++		return NULL;
++	agent->alarm_snapshot_jiffies = jiffies;
++
++	return agent->alarm_snapshot + index * OMCI_ALARM_ENTRY_LEN;
++}
++
++static u8 *omci_alarm_queue_pdu(struct sk_buff_head *queue, u8 action,
++				u16 class_id, u16 entity_id)
++{
++	struct sk_buff *skb = alloc_skb(OMCI_BASELINE_LEN_NO_MIC, GFP_KERNEL);
++	u8 *pdu;
++
++	if (!skb)
++		return NULL;
++	pdu = skb_put_zero(skb, OMCI_BASELINE_LEN_NO_MIC);
++	pdu[2] = action;
++	pdu[3] = OMCI_BASELINE_DEV_ID;
++	put_unaligned_be16(class_id, pdu + 4);
++	put_unaligned_be16(entity_id, pdu + 6);
++	put_unaligned_be32(40, pdu + 40);
++	__skb_queue_tail(queue, skb);
++
++	return pdu;
++}
++
++u8 omci_alarm_next_sequence(struct omci_agent *agent)
++{
++	if (!++agent->alarm_sequence)
++		agent->alarm_sequence = 1;
++
++	return agent->alarm_sequence;
++}
++
++static void omci_alarm_notify(struct omci_agent *agent,
++			      struct sk_buff_head *queue)
++{
++	struct omci_alarm *alarm;
++	u8 *pdu;
++
++	list_for_each_entry(alarm, &agent->alarms, list) {
++		if (!memcmp(alarm->active, alarm->told, sizeof(alarm->told)) ||
++		    omci_alarm_under_arc(agent, alarm->class_id,
++					 alarm->entity_id))
++			continue;
++		pdu = omci_alarm_queue_pdu(queue, OMCI_MSG_TYPE_ALARM_NOTIFICATION,
++					   alarm->class_id, alarm->entity_id);
++		if (!pdu)
++			return;
++		memcpy(pdu + 8, alarm->active, sizeof(alarm->active));
++		pdu[OMCI_ALARM_SEQUENCE_OFFSET] = omci_alarm_next_sequence(agent);
++		memcpy(alarm->told, alarm->active, sizeof(alarm->told));
++	}
++}
++
++/* Alarm reporting control that has run out goes back to 0 by itself. */
++static void omci_alarm_run_arc(struct omci_agent *agent,
++			       struct sk_buff_head *queue)
++{
++	struct omci_mib_object *object;
++	time64_t now = ktime_get_boottime_seconds();
++	unsigned long index;
++
++	xa_for_each(&agent->mib, index, object) {
++		int offset = omci_alarm_arc_offset(agent, object->class_id);
++		struct omci_alarm *alarm;
++		u8 interval;
++		u8 *pdu;
++
++		if (offset < 0 || !object->data[offset])
++			continue;
++		interval = object->data[offset + 1];
++		if (interval == OMCI_ARC_NO_LIMIT)
++			continue;
++		alarm = omci_alarm_find(agent, object->class_id,
++					object->entity_id);
++		if (!object->arc_until ||
++		    (alarm && memchr_inv(alarm->active, 0, sizeof(alarm->active)))) {
++			object->arc_until = now + interval * 60;
++			continue;
++		}
++		if (now < object->arc_until)
++			continue;
++		object->data[offset] = 0;
++		object->arc_until = 0;
++		pdu = omci_alarm_queue_pdu(queue,
++					   OMCI_MSG_TYPE_ATTR_VALUE_CHANGE,
++					   object->class_id, object->entity_id);
++		if (pdu)
++			put_unaligned_be16(object->class_id == OMCI_CLASS_ANI_G ?
++					   OMCI_ATTR_MASK(OMCI_ANI_G_ARC) :
++					   OMCI_ATTR_MASK(OMCI_PPTP_ETHERNET_ARC),
++					   pdu + 8);
++	}
++}
++
++static u64 omci_alarm_bip_sum(const struct omci_agent *agent,
++			      unsigned int seconds)
++{
++	u64 sum = 0;
++
++	while (seconds--)
++		sum += agent->bip[(agent->bip_seconds - 1 - seconds) %
++				  OMCI_BIP_SECONDS];
++
++	return sum;
++}
++
++/* Is the bit error ratio 10^-@exponent or worse? */
++static bool omci_alarm_ber(const struct omci_agent *agent, u8 exponent,
++			   bool active)
++{
++	unsigned int window = exponent <= 8 ? 1 : exponent == 9 ? 10 :
++			      OMCI_BIP_SECONDS;
++
++	/* It has to be ten times better, and for longer, to be over. */
++	if (active) {
++		window = min(window * 10, OMCI_BIP_SECONDS);
++		exponent++;
++	}
++	if (agent->bip_seconds < window)
++		return active;
++
++	return omci_alarm_bip_sum(agent, window) * 1000 >=
++	       (u64)omci_bip_errors[exponent - 3] * window;
++}
++
++static void omci_alarm_check_ber(struct omci_agent *agent,
++				 const struct omci_mib_object *ani, u16 number,
++				 u8 exponent)
++{
++	bool active = omci_alarm_get(agent, ani->class_id, ani->entity_id,
++				     number);
++
++	if (exponent < 3 || exponent > 10)
++		return;
++	omci_alarm_set(agent, ani->class_id, ani->entity_id, number,
++		       omci_alarm_ber(agent, exponent, active));
++}
++
++static void omci_alarm_check_power(struct omci_agent *agent,
++				   const struct omci_mib_object *ani,
++				   unsigned int number, int level, int limit,
++				   bool low)
++{
++	bool active = omci_alarm_get(agent, ani->class_id, ani->entity_id,
++				     number);
++	int margin = active ? OMCI_POWER_HYSTERESIS : 0;
++
++	omci_alarm_set(agent, ani->class_id, ani->entity_id, number,
++		       low ? level < limit + margin : level > limit - margin);
++}
++
++static void omci_alarm_check_optics(struct omci_agent *agent,
++				    const struct omci_mib_object *ani,
++				    const struct omci_telemetry *t)
++{
++	const struct omci_me_desc *desc = omci_me_lookup(agent, OMCI_CLASS_ANI_G);
++	bool alarms = t->valid & OMCI_TELEMETRY_F_BOSA_ALARMS;
++	u8 low, high;
++	int level;
++
++	if (t->valid & OMCI_TELEMETRY_F_BOSA_RX_POWER) {
++		low = ani->data[omci_me_attr_offset(desc, OMCI_ANI_G_LOWER_RX)];
++		high = ani->data[omci_me_attr_offset(desc, OMCI_ANI_G_UPPER_RX)];
++		level = omci_power_nw_to_ani_g_level(t->bosa_rx_power_nw);
++		omci_alarm_check_power(agent, ani, OMCI_ANI_G_ALARM_LOW_RX,
++				       level, low == OMCI_ANI_G_RX_OWN_POLICY ?
++				       OMCI_RX_LOW_DEFAULT : -low * 250, true);
++		omci_alarm_check_power(agent, ani, OMCI_ANI_G_ALARM_HIGH_RX,
++				       level, high == OMCI_ANI_G_RX_OWN_POLICY ?
++				       OMCI_RX_HIGH_DEFAULT : -high * 250, false);
++	}
++
++	low = ani->data[omci_me_attr_offset(desc, OMCI_ANI_G_LOWER_TX)];
++	high = ani->data[omci_me_attr_offset(desc, OMCI_ANI_G_UPPER_TX)];
++	level = omci_power_nw_to_ani_g_level(t->bosa_tx_power_nw);
++	if (low == OMCI_ANI_G_TX_OWN_POLICY && alarms)
++		omci_alarm_set(agent, ani->class_id, ani->entity_id,
++			       OMCI_ANI_G_ALARM_LOW_TX, t->bosa_alarms &
++			       OPTICAL_FRONTEND_ALARM_TX_LOW_POWER);
++	else if (t->valid & OMCI_TELEMETRY_F_BOSA_TX_POWER)
++		omci_alarm_check_power(agent, ani, OMCI_ANI_G_ALARM_LOW_TX,
++				       level, (s8)low * 250, true);
++	if (high == OMCI_ANI_G_TX_OWN_POLICY && alarms)
++		omci_alarm_set(agent, ani->class_id, ani->entity_id,
++			       OMCI_ANI_G_ALARM_HIGH_TX, t->bosa_alarms &
++			       OPTICAL_FRONTEND_ALARM_TX_HIGH_POWER);
++	else if (t->valid & OMCI_TELEMETRY_F_BOSA_TX_POWER)
++		omci_alarm_check_power(agent, ani, OMCI_ANI_G_ALARM_HIGH_TX,
++				       level, (s8)high * 250, false);
++	if (alarms)
++		omci_alarm_set(agent, ani->class_id, ani->entity_id,
++			       OMCI_ANI_G_ALARM_BIAS, t->bosa_alarms &
++			       OPTICAL_FRONTEND_ALARM_TX_HIGH_BIAS);
++}
++
++static void omci_alarm_monitor(struct work_struct *work)
++{
++	struct omci_agent *agent = container_of(to_delayed_work(work),
++						struct omci_agent, monitor_work);
++	struct omci_device *odev = container_of(agent, struct omci_device, agent);
++	struct omci_link_counters link = {};
++	struct omci_telemetry telemetry = {};
++	struct omci_mib_object *ani;
++	struct sk_buff_head queue;
++	struct sk_buff *skb;
++	bool have_link = false;
++	bool up;
++
++	__skb_queue_head_init(&queue);
++	spin_lock_bh(&odev->state_lock);
++	up = odev->channel_up;
++	spin_unlock_bh(&odev->state_lock);
++
++	/* The registers and I2C can take a while, so not under the lock. */
++	if (up) {
++		have_link = odev->ops->get_link_counters &&
++			    !odev->ops->get_link_counters(odev, &link);
++		if (!(agent->monitor_ticks++ % OMCI_POWER_INTERVAL) &&
++		    odev->ops->get_telemetry)
++			odev->ops->get_telemetry(odev, &telemetry);
++	}
++
++	mutex_lock(&agent->lock);
++	if (!agent->enabled)
++		goto unlock;
++	ani = omci_mib_find(agent, OMCI_CLASS_ANI_G, OMCI_ANI_G_ENTITY_ID);
++	if (!up) {
++		agent->bip_seconds = 0;
++		agent->bip_valid = false;
++	} else if (ani) {
++		const struct omci_me_desc *desc =
++			omci_me_lookup(agent, OMCI_CLASS_ANI_G);
++
++		if (have_link && link.bip_valid) {
++			/* The first value is only where to count from. */
++			if (agent->bip_valid) {
++				agent->bip[agent->bip_seconds++ % OMCI_BIP_SECONDS] =
++					min_t(u64, link.bip_errors - agent->bip_last,
++					      U32_MAX);
++				omci_alarm_check_ber(agent, ani, OMCI_ANI_G_ALARM_SF,
++					ani->data[omci_me_attr_offset(desc,
++							OMCI_ANI_G_SF)]);
++				omci_alarm_check_ber(agent, ani, OMCI_ANI_G_ALARM_SD,
++					ani->data[omci_me_attr_offset(desc,
++							OMCI_ANI_G_SD)]);
++			}
++			agent->bip_last = link.bip_errors;
++			agent->bip_valid = true;
++		}
++		if (telemetry.valid)
++			omci_alarm_check_optics(agent, ani, &telemetry);
++	}
++	omci_pm_tick(odev);
++	if (up) {
++		omci_alarm_run_arc(agent, &queue);
++		omci_alarm_notify(agent, &queue);
++	}
++unlock:
++	mutex_unlock(&agent->lock);
++
++	while ((skb = __skb_dequeue(&queue))) {
++		omci_device_xmit(odev, skb->data, skb->len);
++		kfree_skb(skb);
++	}
++	schedule_delayed_work(&agent->monitor_work, HZ);
++}
++
++void omci_alarm_init(struct omci_agent *agent)
++{
++	INIT_LIST_HEAD(&agent->alarms);
++	INIT_DELAYED_WORK(&agent->monitor_work, omci_alarm_monitor);
++}
+diff --git a/net/xpon/omci/internal.h b/net/xpon/omci/internal.h
+index 9c2feaa..f0ff748 100644
+--- a/net/xpon/omci/internal.h
++++ b/net/xpon/omci/internal.h
+@@ -24,6 +24,41 @@
+ #define OMCI_EXTENDED_HEADER_LEN	10
+ #define OMCI_MIC_LEN			4
+ 
++#define OMCI_MSG_TYPE_CREATE		4
++#define OMCI_MSG_TYPE_DELETE		6
++#define OMCI_MSG_TYPE_SET		8
++#define OMCI_MSG_TYPE_GET		9
++#define OMCI_MSG_TYPE_GET_ALL_ALARMS	11
++#define OMCI_MSG_TYPE_GET_ALL_ALARMS_NEXT 12
++#define OMCI_MSG_TYPE_MIB_UPLOAD	13
++#define OMCI_MSG_TYPE_MIB_UPLOAD_NEXT	14
++#define OMCI_MSG_TYPE_MIB_RESET	15
++#define OMCI_MSG_TYPE_ALARM_NOTIFICATION 16
++#define OMCI_MSG_TYPE_ATTR_VALUE_CHANGE 17
++#define OMCI_MSG_TYPE_TEST		18
++#define OMCI_MSG_TYPE_START_SW_DOWNLOAD 19
++#define OMCI_MSG_TYPE_DOWNLOAD_SECTION	20
++#define OMCI_MSG_TYPE_END_SW_DOWNLOAD	21
++#define OMCI_MSG_TYPE_ACTIVATE_SW	22
++#define OMCI_MSG_TYPE_COMMIT_SW	23
++#define OMCI_MSG_TYPE_SYNC_TIME	24
++#define OMCI_MSG_TYPE_REBOOT		25
++#define OMCI_MSG_TYPE_GET_NEXT		26
++#define OMCI_MSG_TYPE_TEST_RESULT	27
++#define OMCI_MSG_TYPE_GET_CURRENT_DATA	28
++#define OMCI_MSG_TYPE_SET_TABLE	29
++
++#define OMCI_ALARM_BITMAP_LEN		28
++/* Class, entity and bit map */
++#define OMCI_ALARM_ENTRY_LEN		(4 + OMCI_ALARM_BITMAP_LEN)
++#define OMCI_ALARM_SEQUENCE_OFFSET	39
++#define OMCI_ALARM_SNAPSHOT_TIMEOUT	(60 * HZ)
++#define OMCI_BIP_SECONDS		64U
++
++#define OMCI_ANI_G_ENTITY_ID		0x8001
++#define OMCI_ANI_G_RX_OWN_POLICY	0xff
++#define OMCI_ANI_G_TX_OWN_POLICY	0x81
++
+ struct omci_skb_cb {
+ 	u64 sequence;
+ 	u32 flags;
+@@ -41,6 +76,8 @@ struct omci_mib_object {
+ 	u8 origin;
+ 	u8 owner_profile;
+ 	bool pending_delete;
++	/* End of alarm reporting control in seconds since boot, 0 if not set */
++	time64_t arc_until;
+ 	u8 data[OMCI_ME_MAX_DATA];
+ 	struct omci_olt_g olt_g;
+ 	struct omci_vlan_tagging_filter vlan_filter;
+@@ -114,6 +151,22 @@ struct omci_agent {
+ 	struct delayed_work reboot_work;
+ 	bool operational;
+ 	u8 alarm_sequence;
++	struct delayed_work monitor_work;
++	u32 monitor_ticks;
++	/* struct omci_alarm */
++	struct list_head alarms;
++	u8 *alarm_snapshot;
++	u16 alarm_snapshot_count;
++	unsigned long alarm_snapshot_jiffies;
++	/* BIP errors of the last seconds */
++	u32 bip[OMCI_BIP_SECONDS];
++	u32 bip_seconds;
++	u64 bip_last;
++	bool bip_valid;
++	/* struct omci_pm, and the interval they share */
++	struct list_head pms;
++	time64_t pm_interval_end;
++	u8 pm_interval;
+ 	u8 profile_effective;
+ 	u32 profile_quirks;
+ 
+@@ -210,6 +263,30 @@ int omci_agent_mib_next(struct omci_device *odev, u32 index,
+ 			const char **name);
+ int omci_agent_olt_g_get(struct omci_device *odev, struct omci_olt_g *olt);
+ 
++struct omci_mib_object *omci_mib_find(struct omci_agent *agent, u16 class_id,
++				      u16 entity_id);
++s16 omci_power_nw_to_ani_g_level(u32 power_nw);
++
++void omci_alarm_init(struct omci_agent *agent);
++void omci_alarm_set(struct omci_agent *agent, u16 class_id, u16 entity_id,
++		    unsigned int number, bool active);
++void omci_alarm_delete(struct omci_agent *agent, u16 class_id, u16 entity_id);
++void omci_alarm_delete_all(struct omci_agent *agent);
++void omci_alarm_restart_arc(const struct omci_agent *agent,
++			    struct omci_mib_object *object, u16 mask);
++u8 omci_alarm_next_sequence(struct omci_agent *agent);
++int omci_alarm_snapshot(struct omci_agent *agent, bool without_arc, u16 *count);
++const u8 *omci_alarm_snapshot_entry(struct omci_agent *agent, u16 index);
++
++void omci_pm_init(struct omci_agent *agent);
++void omci_pm_tick(struct omci_device *odev);
++void omci_pm_synchronize(struct omci_device *odev, unsigned int elapsed);
++void omci_pm_current(struct omci_device *odev, struct omci_mib_object *object);
++u16 omci_pm_counters(const struct omci_device *odev, u16 class_id);
++int omci_pm_create(struct omci_device *odev, u16 class_id, u16 entity_id);
++void omci_pm_delete(struct omci_agent *agent, u16 class_id, u16 entity_id);
++void omci_pm_delete_all(struct omci_agent *agent);
++
+ int omci_table_set_row(struct omci_agent *agent, u16 class_id, u16 entity_id,
+ 		       u8 index, const u8 *row, u8 row_len);
+ int omci_table_read(struct omci_agent *agent, u16 class_id, u16 entity_id,
+diff --git a/net/xpon/omci/me.c b/net/xpon/omci/me.c
+index 2d6d33e..f121e98 100644
+--- a/net/xpon/omci/me.c
++++ b/net/xpon/omci/me.c
+@@ -354,7 +354,7 @@ static const struct omci_attr_desc omci_onu_data_attrs[] = {
+ };
+ 
+ static const struct omci_attr_desc omci_cardholder_attrs[] = {
+-	{ 1, RO }, { 1, RW }, { 1, RW }, { 20, RW }, { 20, RW }, { 2, RO },
++	{ 1, RO }, { 1, RW }, { 1, RW }, { 20, RW }, { 20, RO }, { 1, RO },
+ };
+ 
+ static const struct omci_attr_desc omci_circuit_pack_attrs[] = {
+@@ -511,7 +511,7 @@ static const struct omci_attr_desc omci_gem_iwtp_attrs[] = {
+ 
+ static const struct omci_attr_desc omci_gem_port_ctp_attrs[] = {
+ 	{ 2, RWC }, { 2, RWC }, { 1, RWC }, { 2, RWC }, { 2, RWC }, { 1, RO },
+-	{ 2, RWC }, { 1, RO }, { 2, RWC }, { 2, RW },
++	{ 2, RWC }, { 1, RO }, { 2, RWC }, { 1, RWC },
+ };
+ 
+ static const struct omci_attr_desc omci_gal_profile_attrs[] = {
+diff --git a/net/xpon/omci/pm.c b/net/xpon/omci/pm.c
+new file mode 100644
+index 0000000..eacb118
+--- /dev/null
++++ b/net/xpon/omci/pm.c
+@@ -0,0 +1,308 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Performance monitoring history data (ITU-T G.988 I.4)
++ *
++ * All entities share one interval of 15 minutes. The hardware counters are
++ * collected once a second. At the end of an interval the sums become what Get
++ * returns, and Get current data shows the ones being collected.
++ */
++
++#include <linux/kernel.h>
++#include <linux/list.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "internal.h"
++
++#define OMCI_PM_INTERVAL		900
++#define OMCI_PM_ATTRS			16
++/* Counters come after the interval end time and the threshold pointer. */
++#define OMCI_PM_FIRST_COUNTER		2
++#define OMCI_PM_INTERVAL_END		0
++#define OMCI_PM_THRESHOLD_OFFSET	1
++
++struct omci_pm {
++	struct list_head list;
++	u16 class_id;
++	u16 entity_id;
++	bool primed;
++	u64 last[OMCI_PM_ATTRS];
++	u64 sum[OMCI_PM_ATTRS];
++};
++
++struct omci_pm_reading {
++	u64 value[OMCI_PM_ATTRS];
++	u16 valid;	/* Attribute mask */
++	u16 wraps;	/* those of 32 bits */
++};
++
++/* The counters of @class_id that there is hardware for. */
++u16 omci_pm_counters(const struct omci_device *odev, u16 class_id)
++{
++	switch (class_id) {
++	case OMCI_CLASS_FEC_PM:
++		return odev->ops->get_link_counters ? GENMASK(13, 9) : 0;
++	case OMCI_CLASS_GEM_PORT_PM:
++		return odev->ops->get_gem_counters ? GENMASK(13, 10) : 0;
++	default:
++		return 0;
++	}
++}
++
++static void omci_pm_read(struct omci_device *odev, u16 class_id, u16 entity_id,
++			 struct omci_pm_reading *r)
++{
++	struct omci_link_counters link = {};
++	struct omci_gem_counters gem = {};
++	struct omci_mib_object *ctp;
++
++	r->valid = 0;
++	r->wraps = 0;
++	switch (class_id) {
++	case OMCI_CLASS_FEC_PM:
++		if (!odev->ops->get_link_counters ||
++		    odev->ops->get_link_counters(odev, &link) || !link.fec_valid)
++			return;
++		r->value[2] = link.fec_corrected_bytes;
++		r->value[3] = link.fec_corrected_codewords;
++		r->value[4] = link.fec_uncorrectable_codewords;
++		r->value[5] = link.fec_codewords;
++		r->value[6] = link.fec_seconds;
++		r->valid = GENMASK(13, 9);
++		r->wraps = r->valid;
++		return;
++	case OMCI_CLASS_GEM_PORT_PM:
++		ctp = omci_mib_find(&odev->agent, OMCI_CLASS_GEM_PORT_CTP,
++				    entity_id);
++		if (!ctp || !odev->ops->get_gem_counters ||
++		    odev->ops->get_gem_counters(odev, get_unaligned_be16(ctp->data),
++						&gem))
++			return;
++		r->value[2] = gem.tx_frames;
++		r->value[3] = gem.rx_frames;
++		r->value[4] = gem.rx_bytes;
++		r->value[5] = gem.tx_bytes;
++		r->valid = GENMASK(13, 10);
++		return;
++	default:
++		return;
++	}
++}
++
++static struct omci_pm *omci_pm_find(struct omci_agent *agent, u16 class_id,
++				    u16 entity_id)
++{
++	struct omci_pm *pm;
++
++	list_for_each_entry(pm, &agent->pms, list)
++		if (pm->class_id == class_id && pm->entity_id == entity_id)
++			return pm;
++
++	return NULL;
++}
++
++static u64 omci_pm_delta(u64 now, u64 last, bool wraps)
++{
++	if (now >= last)
++		return now - last;
++	/* Around the end, or started again from 0 with the hardware? */
++	if (wraps && last >= 3ULL << 30 && now < 1ULL << 30)
++		return (u32)(now - last);
++
++	return now;
++}
++
++static void omci_pm_collect(struct omci_device *odev, struct omci_pm *pm)
++{
++	const struct omci_me_desc *desc = omci_me_lookup(&odev->agent,
++							 pm->class_id);
++	struct omci_pm_reading r;
++	unsigned int i;
++
++	omci_pm_read(odev, pm->class_id, pm->entity_id, &r);
++	if (!r.valid || !desc)
++		return;
++	for (i = OMCI_PM_FIRST_COUNTER; i < desc->num_attrs; i++) {
++		u16 bit = OMCI_ATTR_MASK(i);
++		u64 max = desc->attrs[i].len >= 8 ? U64_MAX :
++			  BIT_ULL(desc->attrs[i].len * 8) - 1;
++		u64 delta;
++
++		if (!(r.valid & bit))
++			continue;
++		if (pm->primed) {
++			delta = omci_pm_delta(r.value[i], pm->last[i],
++					      r.wraps & bit);
++			pm->sum[i] = delta > max - pm->sum[i] ? max :
++				     pm->sum[i] + delta;
++		}
++		pm->last[i] = r.value[i];
++	}
++	pm->primed = true;
++}
++
++static void omci_pm_put(u8 *data, u8 len, u64 value)
++{
++	while (len--) {
++		data[len] = value;
++		value >>= 8;
++	}
++}
++
++static void omci_pm_store(const struct omci_me_desc *desc, const struct omci_pm *pm,
++			  struct omci_mib_object *object)
++{
++	unsigned int i;
++
++	for (i = OMCI_PM_FIRST_COUNTER; i < desc->num_attrs; i++)
++		omci_pm_put(object->data + omci_me_attr_offset(desc, i),
++			    desc->attrs[i].len, pm->sum[i]);
++}
++
++/* Alert numbers and thresholds of the FEC counters; no other class has any. */
++static void omci_pm_check_thresholds(struct omci_agent *agent,
++				     const struct omci_pm *pm,
++				     const struct omci_mib_object *object,
++				     bool clear)
++{
++	static const struct {
++		u8 attr;
++		u8 alarm;
++		u8 threshold;
++	} alerts[] = { { 2, 0, 0 }, { 3, 1, 1 }, { 4, 2, 2 }, { 6, 4, 3 } };
++	struct omci_mib_object *data;
++	unsigned int i;
++
++	if (pm->class_id != OMCI_CLASS_FEC_PM)
++		return;
++	data = omci_mib_find(agent, OMCI_CLASS_THRESHOLD_DATA_1,
++			     get_unaligned_be16(object->data +
++						OMCI_PM_THRESHOLD_OFFSET));
++	for (i = 0; i < ARRAY_SIZE(alerts); i++) {
++		u32 limit = data ? get_unaligned_be32(data->data +
++						      alerts[i].threshold * 4) : 0;
++
++		if (clear)
++			omci_alarm_set(agent, pm->class_id, pm->entity_id,
++				       alerts[i].alarm, false);
++		else if (limit && limit != U32_MAX &&
++			 pm->sum[alerts[i].attr] >= limit)
++			omci_alarm_set(agent, pm->class_id, pm->entity_id,
++				       alerts[i].alarm, true);
++	}
++}
++
++void omci_pm_tick(struct omci_device *odev)
++{
++	struct omci_agent *agent = &odev->agent;
++	time64_t now = ktime_get_boottime_seconds();
++	struct omci_mib_object *object;
++	struct omci_pm *pm;
++	bool end;
++
++	end = now >= agent->pm_interval_end;
++	if (end) {
++		agent->pm_interval++;
++		agent->pm_interval_end += OMCI_PM_INTERVAL;
++		if (agent->pm_interval_end <= now)
++			agent->pm_interval_end = now + OMCI_PM_INTERVAL;
++	}
++	list_for_each_entry(pm, &agent->pms, list) {
++		object = omci_mib_find(agent, pm->class_id, pm->entity_id);
++		if (!object)
++			continue;
++		omci_pm_collect(odev, pm);
++		omci_pm_check_thresholds(agent, pm, object, end);
++		if (!end)
++			continue;
++		omci_pm_store(omci_me_lookup(agent, pm->class_id), pm, object);
++		object->data[OMCI_PM_INTERVAL_END] = agent->pm_interval;
++		memset(pm->sum, 0, sizeof(pm->sum));
++	}
++}
++
++/*
++ * Synchronize time: start again at interval 0, @elapsed seconds into it, and
++ * forget everything that was collected.
++ */
++void omci_pm_synchronize(struct omci_device *odev, unsigned int elapsed)
++{
++	struct omci_agent *agent = &odev->agent;
++	struct omci_mib_object *object;
++	const struct omci_me_desc *desc;
++	struct omci_pm *pm;
++
++	agent->pm_interval = 0;
++	agent->pm_interval_end = ktime_get_boottime_seconds() +
++				 OMCI_PM_INTERVAL - elapsed % OMCI_PM_INTERVAL;
++	list_for_each_entry(pm, &agent->pms, list) {
++		object = omci_mib_find(agent, pm->class_id, pm->entity_id);
++		desc = omci_me_lookup(agent, pm->class_id);
++		if (!object || !desc)
++			continue;
++		omci_pm_collect(odev, pm);
++		memset(pm->sum, 0, sizeof(pm->sum));
++		omci_pm_store(desc, pm, object);
++		object->data[OMCI_PM_INTERVAL_END] = 0;
++		omci_pm_check_thresholds(agent, pm, object, true);
++	}
++}
++
++/* Fill @object with the sums of the running interval. */
++void omci_pm_current(struct omci_device *odev, struct omci_mib_object *object)
++{
++	const struct omci_me_desc *desc = omci_me_lookup(&odev->agent,
++							 object->class_id);
++	struct omci_pm *pm = omci_pm_find(&odev->agent, object->class_id,
++					  object->entity_id);
++
++	if (!pm || !desc)
++		return;
++	omci_pm_collect(odev, pm);
++	omci_pm_store(desc, pm, object);
++}
++
++int omci_pm_create(struct omci_device *odev, u16 class_id, u16 entity_id)
++{
++	struct omci_pm *pm;
++
++	if (omci_pm_find(&odev->agent, class_id, entity_id))
++		return 0;
++	pm = kzalloc(sizeof(*pm), GFP_KERNEL);
++	if (!pm)
++		return -ENOMEM;
++	pm->class_id = class_id;
++	pm->entity_id = entity_id;
++	list_add_tail(&pm->list, &odev->agent.pms);
++	omci_pm_collect(odev, pm);
++
++	return 0;
++}
++
++void omci_pm_delete(struct omci_agent *agent, u16 class_id, u16 entity_id)
++{
++	struct omci_pm *pm = omci_pm_find(agent, class_id, entity_id);
++
++	if (pm) {
++		list_del(&pm->list);
++		kfree(pm);
++	}
++}
++
++void omci_pm_delete_all(struct omci_agent *agent)
++{
++	struct omci_pm *pm, *next;
++
++	list_for_each_entry_safe(pm, next, &agent->pms, list) {
++		list_del(&pm->list);
++		kfree(pm);
++	}
++}
++
++void omci_pm_init(struct omci_agent *agent)
++{
++	INIT_LIST_HEAD(&agent->pms);
++	agent->pm_interval = 0;
++	agent->pm_interval_end = ktime_get_boottime_seconds() + OMCI_PM_INTERVAL;
++}

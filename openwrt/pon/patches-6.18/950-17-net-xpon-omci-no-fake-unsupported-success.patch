@@ -1,0 +1,20 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: xpon: omci: disable default fake success for unsupported MEs
+
+Fixes audit finding #12 (AlphaWRT 0011/0012): do not silently return fake
+OMCI_RESULT_SUCCESS on unsupported/CTC/LOID MEs in the default profile table.
+
+Based on 0011 and 0012 of AlphaWRT (https://github.com/idiazraz/gn630v-alphawrt, GPL-2.0) by idiazraz.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/net/xpon/omci/profiles.c
++++ b/net/xpon/omci/profiles.c
+@@ -34,7 +34,6 @@
+ 	}, {
+ 		.profile = OMCI_OLT_PROFILE_DASAN,
+ 		.quirks = OMCI_OLT_QUIRK_ALLOW_SET_CREATE |
+-			  OMCI_OLT_QUIRK_FAKE_UNSUPPORTED_SUCCESS |
+ 			  OMCI_OLT_QUIRK_IGNORE_UNSUPPORTED_UNI |
+ 			  OMCI_OLT_QUIRK_DASAN_MULTICAST_ANI,
+ 		.name = "dasan",
