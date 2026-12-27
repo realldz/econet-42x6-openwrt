@@ -113,6 +113,15 @@
 		en7571: lddla@70 {
 			compatible = "airoha,en7571";
 			reg = <0x70>;
+
+			/*
+			 * Laser calibration of this very unit, read from the factory
+			 * block. The file name is only a fallback for a unit whose
+			 * factory block is damaged; no such file is shipped. Without
+			 * valid calibration the driver keeps the transmitter off.
+			 */
+			nvmem-cells = <&en7571_bob>;
+			nvmem-cell-names = "calibration";
 			firmware-name = "airoha/en7571_bob.bin";
 
 			/*
@@ -686,8 +695,8 @@
 
 		/*
 		 * 0x6900000-0x8000000 (23 MB) = vendor raw area. Only the start of
-		 * it is declared below (the read-only "bob" factory block, whose
-		 * GPON serial cell the OMCI stack reads); the rest stays
+		 * it is declared below (the read-only "bob" factory block with the
+		 * GPON serial number and the laser calibration); the rest stays
 		 * undeclared and is never written.
 		 */
 
@@ -727,6 +736,11 @@
 
 			gpon_serial: gpon-serial-number@2bc {
 				reg = <0x2BC 0xC>;
+			};
+
+			/* EN7571 calibration words; signature 0x07050701 at +0x94 */
+			en7571_bob: calibration@497 {
+				reg = <0x497 0x200>;
 			};
 		};
 

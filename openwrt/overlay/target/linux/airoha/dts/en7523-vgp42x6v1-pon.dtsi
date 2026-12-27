@@ -11,41 +11,41 @@
  * copying the community tree (whose nodes reference labels that do not exist
  * in this tree):
  *
- *   airoha_xpon_probe()          drivers/net/ethernet/airoha/airoha_xpon.c:4233
+ *   airoha_xpon_probe()          drivers/net/ethernet/airoha/airoha_xpon.c
  *     - data = device_get_match_data()     -> compatible "airoha,en7523-xpon"
  *     - syscon_regmap_lookup_by_phandle("airoha,scu")  MANDATORY
  *     - devm_reset_control_get_optional_exclusive("mac")  (optional)
  *     - devm_phy_get("xpon")               MANDATORY (phys/phy-names)
  *     - of_parse_phandle("ethernet")      optional; present means no auto-probe
  *     - platform_get_resource_byname("mac") + resource_size >= V1_XPON_REGION_SIZE
- *       = 0x10000 (airoha_xpon.h:21)      -> reg must be 0x10000 or larger
- *     - platform_get_irq_byname("mac"); dying-gasp is optional (:4049)
+ *       = 0x10000 (airoha_xpon.h)      -> reg must be 0x10000 or larger
+ *     - platform_get_irq_byname("mac"); dying-gasp is optional
  *     - priv->mode = AIROHA_XPON_MODE_GPON  (hardcoded; there is no
  *       "airoha,pon-mode" property at this milestone -- do not add one)
  *
- *   airoha_xpon_phy_probe()      drivers/phy/airoha/phy-airoha-xpon.c:1269
+ *   airoha_xpon_phy_probe()      drivers/phy/airoha/phy-airoha-xpon.c
  *     - platform_get_resource(..., 0)    -> only reg[0] is mapped
  *     - devm_reset_control_get_exclusive("phy")  MANDATORY (not optional)
- *     - no IRQ, no pinctrl, no other property is read
+ *     - platform_get_irq_optional(0): link events; without it the driver polls
+ *     - airoha,chip-scu: crystal strap and PON pad routing
+ *     - airoha,pma-ncpo: program the PMA oscillators (see xpon_phy below)
  *
- *   airoha_setup_phylink()       drivers/net/ethernet/airoha/airoha_eth.c:5252
+ *   airoha_setup_phylink()       drivers/net/ethernet/airoha/airoha_eth.c
  *     - of_get_phy_mode() failing means "incorrect phy-mode", so GDM2 must
  *       declare a phy-mode.
- *     - GDM2 declares `phy-mode = "2500base-x"` + `pcs-handle = <&pon_pcs>`
- *       so the real PCS/PMA programs the optical SERDES (the earlier M6 value
- *       "internal" took the no-PCS branch while CONFIG_PCS_AIROHA_EN7523 was
- *       still off).
+ *     - GDM2 declares `phy-mode = "internal"` and no pcs-handle: in GPON mode
+ *       the xPON PHY driver owns the serdes.
  *     - no fixed-link is declared: phylink_of_phy_connect() then returns
  *       -ENODEV, which is exactly the "no PHY or fixed-link, using xPON link
- *       state" path (:3168) -- the AIROHA_PRIV_F_XPON_MANAGED flag is set by
+ *       state" path -- the AIROHA_PRIV_F_XPON_MANAGED flag is set by
  *       airoha_eth_register_xpon().
  *
  *   airoha_eth_get_xpon_netdev() looks for the netdev whose port->id ==
- *   AIROHA_GDM2_IDX (:178), so a gdm2 node is MANDATORY -- without it xpon
+ *   AIROHA_GDM2_IDX, so a gdm2 node is MANDATORY -- without it xpon
  *   defers its probe forever.
  *
  *   GPON identity: exactly ONE property is read from the DT here --
- *   "omci-vendor-id" (net/xpon/omci/identity.c:382). The serial comes from an
+ *   "omci-vendor-id" (net/xpon/omci/identity.c). The serial comes from an
  *   nvmem cell (see the "bob" partition in the board DTS); serial,
  *   equipment-id and software versions have no DT property and belong to
  *   userspace (/etc/config/omci, ubus omci.agent).
@@ -64,15 +64,11 @@
 		reg = <2>;
 
 		/*
-		 * "2500base-x" selects the en7523_pcs_pon_serdes_2500basex_init()
-		 * branch added by patch 930-47 (patch 930-51 covers the
-		 * 1000Base-X rate fallback). The value was "internal" before the
-		 * PCS was enabled because airoha_setup_phylink() only takes the
-		 * no-PCS branch without pcs-handle. Modelled on
-		 * an7583.dtsi: gdm2 { pcs-handle = <&pon_pcs>; }.
+		 * GPON: the serdes belongs to the xPON PHY (xpon_phy). With the
+		 * Active Ethernet PCS attached, phylink would program the same
+		 * PMA for 2500Base-X and put SSR3.PON_MODE back to SGMII.
 		 */
-		phy-mode = "2500base-x";
-		pcs-handle = <&pon_pcs>;
+		phy-mode = "internal";
 
 		/*
 		 * Behavioural, not just a flag: airoha_eth.c reads this property
@@ -85,16 +81,10 @@
 		 */
 		airoha,xpon-managed;
 
-		/*
-		 * PLACEHOLDER: this MAC names the PON-side netdev only (it is not
-		 * the GPON L2 address). Without any mac-address the driver falls
-		 * back to eth_hw_addr_random() -- a new MAC on every boot. Write
-		 * your own board's address here; the address this support was
-		 * developed on is redacted. Keep the first octet 02: a unicast,
-		 * locally administered placeholder cannot collide with a
-		 * vendor-assigned assignment.
-		 */
-		mac-address = [02 00 00 00 00 00];
+		/* Base address + 5: the one the LAN ports (+1..+4) and the
+		 * radios (+6, +7) leave free. Stable across boots. */
+		nvmem-cells = <&ethaddr 5>;
+		nvmem-cell-names = "mac-address";
 
 		status = "okay";
 	};
@@ -160,6 +150,18 @@
 		reset-names = "phy";
 
 		airoha,scu = <&scu_reg>;
+		airoha,chip-scu = <&scu>;	/* IOMUX_CTRL_3, crystal strap */
+
+		/*
+		 * The vendor firmware of this board programs the oscillators of
+		 * the PMA for the crystal it finds (25 or 40 MHz). Other EN7523
+		 * boards keep the reset values, and one of them does not lock
+		 * with these.
+		 */
+		airoha,pma-ncpo;
+
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
 
 		#phy-cells = <0>;
 
@@ -174,12 +176,10 @@
 
 		/*
 		 * resource_size("mac") must be >= 0x10000 (V1_XPON_REGION_SIZE)
-		 * -- exactly what is declared here. "tx-off" is the laser-off
-		 * register used on TX disable.
+		 * -- exactly what is declared here.
 		 */
-		reg = <0x1fb60000 0x10000>,
-		      <0x1fa2ff24 0x4>;
-		reg-names = "mac", "tx-off";
+		reg = <0x1fb60000 0x10000>;
+		reg-names = "mac";
 
 		interrupt-parent = <&gic>;
 		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>,	/* mac */
@@ -224,30 +224,12 @@
 		 * fallback when this property is missing). */
 		ethernet = <&gdm2>;
 
-		/* ---------------------------------------------------------
-		 * GPON identity
-		 * ---------------------------------------------------------
-		 * (a) VENDOR -- the ONLY DT property the identity block reads:
-		 *     the properties[] table in net/xpon/omci/identity.c has just
-		 *     "omci-vendor-id". It has NO "omci-serial-number": the vendor
-		 *     DT of this board family declares one, but this driver never
-		 *     reads it, so do not declare it and expect it to work.
-		 *     PLACEHOLDER below: replace with the first four characters of
-		 *     your own unit's GPON serial.
-		 *
-		 * (b) SERIAL -- MANDATORY through the nvmem cell named
-		 *     "gpon-serial-number" (identity.c). Without the cell the code
-		 *     falls back to gpon_random_serial_number() and the serial
-		 *     changes on every boot (measured twice). The cell points at
-		 *     the read-only "bob" partition declared in the board DTS;
-		 *     the serial sits 0x2BC into the vendor factory block.
-		 *
-		 * Both live on the `xpon` node (and nowhere else) because
-		 * agent.c calls omci_identity_load(odev->parent, ...) -- the OMCI
-		 * device's parent IS xpon, which is where "omci-vendor-id" is
-		 * already read successfully.
+		/*
+		 * GPON identity: vendor ID and serial number both come from the
+		 * factory block (cell "gpon-serial-number", 12 characters: four
+		 * for the vendor, eight hex digits). No "omci-vendor-id" here, it
+		 * would only name a vendor for a serial number that is not known.
 		 */
-		omci-vendor-id = "XXXX";
 		nvmem-cells = <&gpon_serial>;
 		nvmem-cell-names = "gpon-serial-number";
 
@@ -257,27 +239,12 @@
 	/* -----------------------------------------------------------------
 	 * PON PCS/PMA -- 0x1fa60000
 	 * --------------------------------------------------------------
-	 * Why this node exists: `airoha_setup_phylink()` only takes the
-	 * no-PCS branch when a MAC port declares `phy-mode = "internal"` and
-	 * no pcs-handle. To let the real PCS/PMA program the optical SERDES
-	 * you need (a) CONFIG_PCS_AIROHA_EN7523 on -- proven regression-free
-	 * on hardware -- and (b) this node plus pcs-handle on gdm2.
+	 * Active Ethernet only. It drives the same serdes as xpon_phy, so it
+	 * stays off while the port runs GPON.
 	 *
 	 * The five `reg-names` must match the en7523_pon_res[] array in
-	 * drivers/net/pcs/airoha/pcs-en7523.c exactly -- "pcs-mac", "pcs1",
-	 * "pcs2", "an", "rate-adapt" -- because the driver looks them up with
-	 * platform_get_resource_byname. Do NOT copy the example from the
-	 * airoha,en7523-pcs.yaml binding: it writes "pcs_mac" (underscores)
-	 * and is older than the driver. Addresses and sizes follow the PON
-	 * example in that same binding.
-	 *
-	 * No `resets` here even though the binding allows it: the driver uses
-	 * devm_reset_control_bulk_get_optional_exclusive(), so a missing reset
-	 * is silently skipped, but declaring them would fail -- the two resets
-	 * EN7523_XPON_MAC_RST / EN7523_XPON_PHY_RST are already held
-	 * *exclusive* by the `xpon` and `xpon_phy` nodes, so bulk_get would
-	 * return -EBUSY and kill the PCS probe. MAC/PHY reset stays with those
-	 * two nodes, as before.
+	 * drivers/net/pcs/airoha/pcs-en7523.c exactly. No `resets`: the XPON
+	 * MAC and PHY resets are held exclusive by xpon and xpon_phy.
 	 */
 	pon_pcs: pcs@1fa60000 {
 		compatible = "airoha,en7523-pcs-pon";
@@ -296,7 +263,7 @@
 
 		#pcs-cells = <0>;
 
-		status = "okay";
+		status = "disabled";
 	};
 };
 
