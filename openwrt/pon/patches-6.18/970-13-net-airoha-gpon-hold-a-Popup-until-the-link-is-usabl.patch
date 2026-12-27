@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:23:43 +0700
+Subject: [PATCH] net: airoha: gpon: hold a Popup until the link is usable
+
+A Popup can arrive before the PHY has reported a settled link. The driver
+then left O6 at once, the link work saw a link that was still down and
+took the ONU back to O6, and the OLT had no reason to repeat the message.
+Remember the target and leave O6 when the link is there. TO2 still ends
+the wait.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_ploam.c | 32 ++++++++++++++++++----
+ drivers/net/ethernet/airoha/airoha_ploam.h |  3 ++
+ drivers/net/ethernet/airoha/airoha_xpon.c  | 24 ++++++++--------
+ 3 files changed, 43 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.c b/drivers/net/ethernet/airoha/airoha_ploam.c
+index 3e41808..31461ad 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -34,6 +34,8 @@ struct ploam_priv {
+ 	bool			emergency_state;
+ 	/* O7 for a reason of our own: the OLT cannot lift it. */
+ 	bool			hold;
++	/* Where a Popup leads that came before the link was usable, or 0 */
++	enum gpon_state		popup_target;
+ 
+ 	u8			sn[8];
+ 	u8			passwd[10];
+@@ -466,6 +468,18 @@ send_ack:
+ 	ploam_send_ack(pp, type, dm_bytes);
+ }
+ 
++/*
++ * The receiver may deliver a Popup before the PHY has settled. Leaving O6 then
++ * would look like another loss of signal, so wait for ploam_notify_link().
++ */
++static void ploam_popup(struct ploam_priv *pp, enum gpon_state target)
++{
++	if (pp->ops->link_ready(pp->hw_priv))
++		ploam_set_state(pp, target);
++	else
++		pp->popup_target = target;
++}
++
+ /* PLOAM_DOWN_POPUP (0x0C) — broadcast or unicast */
+ static void handle_popup(struct ploam_priv *pp, u8 onu_id)
+ {
+@@ -474,10 +488,8 @@ static void handle_popup(struct ploam_priv *pp, u8 onu_id)
+ 	if (pp->state != GPON_O6_POPUP)
+ 		return;
+ 
+-	if (onu_id == PLOAM_ONU_BCAST)
+-		ploam_set_state(pp, GPON_O4_RANGING);
+-	else
+-		ploam_set_state(pp, GPON_O5_OPERATION);
++	ploam_popup(pp, onu_id == PLOAM_ONU_BCAST ? GPON_O4_RANGING :
++						    GPON_O5_OPERATION);
+ }
+ 
+ /* PLOAM_DOWN_REQUEST_KEY (0x0D) — unicast */
+@@ -595,7 +607,7 @@ static void handle_swift_popup(struct ploam_priv *pp, u8 onu_id)
+ 	if (onu_id != PLOAM_ONU_BCAST)
+ 		return;
+ 	if (pp->state == GPON_O6_POPUP)
+-		ploam_set_state(pp, GPON_O5_OPERATION);
++		ploam_popup(pp, GPON_O5_OPERATION);
+ }
+ 
+ /* PLOAM_DOWN_RANGING_ADJUSTMENT (0x17) — unicast or broadcast */
+@@ -674,6 +686,15 @@ void ploam_reset(struct ploam_priv *pp)
+ 	/* emergency_state is sticky: only cleared by Disable_SN PARTICIPATE */
+ }
+ 
++/* The PHY has a usable link: begin an activation or finish a Popup. */
++void ploam_notify_link(struct ploam_priv *pp)
++{
++	if (pp->state == GPON_O6_POPUP && pp->popup_target)
++		ploam_set_state(pp, pp->popup_target);
++	else
++		ploam_start(pp);
++}
++
+ void ploam_start(struct ploam_priv *pp)
+ {
+ 	if (pp->state != GPON_O1_INITIAL)
+@@ -821,6 +842,7 @@ void ploam_notify_los(struct ploam_priv *pp)
+ 		 * counted: it must not make the next ones look like repeats.
+ 		 */
+ 		pp->dedup_prev_valid = false;
++		pp->popup_target = 0;
+ 		ploam_set_state(pp, GPON_O6_POPUP);
+ 		break;
+ 	default:
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.h b/drivers/net/ethernet/airoha/airoha_ploam.h
+index 39c3561..4ed33bf 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.h
++++ b/drivers/net/ethernet/airoha/airoha_ploam.h
+@@ -113,6 +113,7 @@ struct ploam_msg {
+  *   manage carrier, MBI interface, etc.
+  * @deactivate: OLT sent Deactivate_ONU; trigger a full hardware disable/reset.
+  * @emergency_changed: the OLT disabled this ONU, or allowed it again.
++ * @link_ready: the PHY has a usable downstream link.
+  */
+ struct ploam_ops {
+ 	void (*send_upstream)(void *priv, const struct ploam_msg *msg, int times);
+@@ -133,6 +134,7 @@ struct ploam_ops {
+ 	void (*state_changed)(void *priv, enum gpon_state state);
+ 	void (*deactivate)(void *priv);
+ 	void (*emergency_changed)(void *priv, bool on);
++	bool (*link_ready)(void *priv);
+ };
+ 
+ struct ploam_priv;
+@@ -157,6 +159,7 @@ void ploam_handle_downstream(struct ploam_priv *pp,
+ void ploam_notify_dying_gasp(struct ploam_priv *pp);
+ void ploam_notify_ber(struct ploam_priv *pp, u32 bip_count);
+ void ploam_notify_los(struct ploam_priv *pp);
++void ploam_notify_link(struct ploam_priv *pp);
+ 
+ /* State queries */
+ enum gpon_state ploam_get_state(const struct ploam_priv *pp);
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 35bef7f..331b966 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -2707,6 +2707,16 @@ static void gpon_cb_deactivate(void *hw_priv)
+ 		mod_delayed_work(priv->fsm_wq, &priv->restart_work, delay);
+ }
+ 
++/* An unreadable link counts as up, so that it cannot keep the FSM in O1. */
++static bool gpon_phy_link(void *hw_priv)
++{
++	struct xpon_priv *priv = hw_priv;
++	bool ready, los;
++
++	return airoha_xpon_phy_get_link_state(priv->phy, &ready, &los) ||
++	       (ready && !los);
++}
++
+ static const struct ploam_ops gpon_ploam_ops = {
+ 	.send_upstream       = gpon_cb_send_upstream,
+ 	.set_onu_id          = gpon_cb_set_onu_id,
+@@ -2724,6 +2734,7 @@ static const struct ploam_ops gpon_ploam_ops = {
+ 	.state_changed       = gpon_cb_state_changed,
+ 	.deactivate          = gpon_cb_deactivate,
+ 	.emergency_changed   = gpon_cb_emergency_changed,
++	.link_ready          = gpon_phy_link,
+ };
+ 
+ /* -----------------------------------------------------------------------
+@@ -2740,15 +2751,6 @@ static void gpon_phy_event(void *data, enum airoha_xpon_phy_event event)
+ 	mod_delayed_work(priv->fsm_wq, &priv->phy_link_work, 0);
+ }
+ 
+-/* An unreadable link counts as up, so that it cannot keep the FSM in O1. */
+-static bool gpon_phy_link(struct xpon_priv *priv)
+-{
+-	bool ready, los;
+-
+-	return airoha_xpon_phy_get_link_state(priv->phy, &ready, &los) ||
+-	       (ready && !los);
+-}
+-
+ static int gpon_enable(struct xpon_priv *priv)
+ {
+ 	u32 fifo_depth, irq_mask, known, pending, unknown, wan_conf;
+@@ -3241,8 +3243,8 @@ static void airoha_xpon_phy_link_work_fn(struct work_struct *work)
+ 		}
+ 		if (!link)
+ 			ploam_notify_los(priv->ploam);
+-		else if (st == GPON_O1_INITIAL)
+-			ploam_start(priv->ploam);
++		else
++			ploam_notify_link(priv->ploam);
+ 	}
+ 
+ 	/*

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The OLT disabled this ONU (Disable_Serial_Number) or allowed it again. The
+# first must survive a power cycle, see /etc/init.d/gpon.
+
+case "$GPON_EMERGENCY_STOP" in
+1)
+	if [ ! -e /etc/gpon/emergency-stop ]; then
+		mkdir -p /etc/gpon
+		: > /etc/gpon/emergency-stop
+		sync
+		logger -t gpon "disabled by the OLT"
+	fi
+	;;
+0)
+	if [ -e /etc/gpon/emergency-stop ]; then
+		rm -f /etc/gpon/emergency-stop
+		sync
+		logger -t gpon "allowed by the OLT again"
+	fi
+	;;
+esac

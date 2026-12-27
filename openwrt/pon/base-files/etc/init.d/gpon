@@ -1,0 +1,74 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Loads the GPON driver. It activates as soon as it is loaded, so everything it
+# has to know before the first burst is a module parameter, and the module is not
+# in /etc/modules.d. By itself the driver only listens: mode 'on' is what allows
+# it to send.
+
+START=19	# before network
+
+STATE=/etc/gpon
+STOPPED=$STATE/emergency-stop	# written by /etc/hotplug.d/platform/10-gpon
+TRIES=$STATE/unfinished-boots
+MAX_TRIES=3
+SETTLE=120
+
+say() { logger -s -t gpon "$*"; }
+
+# A driver that hangs the SoC would do so at every boot. After $MAX_TRIES boots
+# that did not live for $SETTLE seconds, leave the module out once.
+boot() {
+	local tries=0
+
+	[ -s $TRIES ] && read -r tries < $TRIES
+	case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+	if [ "$tries" -ge $MAX_TRIES ]; then
+		rm -f $TRIES
+		say "not started: the last $tries boots ended within $SETTLE s. The next boot tries again; now: /etc/init.d/gpon start"
+		return 0
+	fi
+
+	mkdir -p $STATE
+	echo $((tries + 1)) > $TRIES
+	sync
+	start
+	( sleep $SETTLE; rm -f $TRIES ) < /dev/null > /dev/null 2>&1 &
+}
+
+start() {
+	local mode args=
+
+	if [ -d /sys/module/airoha_xpon ]; then
+		say "already running"
+		return 0
+	fi
+
+	config_load gpon
+	config_get mode main mode listen
+	case "$mode" in
+	on)	args=gpon_listen_only=0 ;;
+	off)	return 0 ;;
+	*)	[ "$mode" = listen ] || say "unknown mode '$mode', listening only"
+		mode=listen
+		args=gpon_listen_only=1 ;;
+	esac
+
+	if [ -e $STOPPED ]; then
+		say "the OLT disabled this ONU; it stays dark until the OLT allows it again"
+		args="$args gpon_emergency_stop=1"
+	fi
+
+	if ! insmod airoha-xpon $args; then
+		say "cannot load airoha-xpon"
+		return 1
+	fi
+	say "started, mode $mode"
+	# rpcd is up already, but found no device to configure
+	omcictl apply > /dev/null 2>&1
+	return 0
+}
+
+stop() {
+	[ ! -d /sys/module/airoha_xpon ] || rmmod airoha-xpon
+}
