@@ -1,0 +1,215 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] fstools: do not discard a NAND overlay that only lost a marker
+
+Two cases ended in the loss of the configuration without any error:
+
+- The volume is identified by the first word of its first block. JFFS2 erases
+  and rewrites that block like any other, so a power cut can leave it empty.
+  The volume was then taken for a new one: the system came up with defaults in
+  RAM and copied them over the intact files at the end of boot. On NAND, look at
+  the other blocks before calling a volume empty, and start at the first block
+  that is not bad.
+- An overlay without a .fs_state link was taken for one whose setup had been
+  interrupted, and all files were deleted. The link can get lost like any
+  other directory entry. Record "pending" before the first copy starts, replace
+  the link atomically, and keep the files if there are any but no state.
+
+If the overlay is mounted but cannot be moved into place, report the RAM
+fallback the same way as for a failed mount.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/libfstools/mtd.c
++++ b/libfstools/mtd.c
+@@ -181,9 +181,62 @@
+ 	return v;
+ }
+ 
++static int mtd_block_bad(struct mtd_volume *p, __u64 offset)
++{
++	long long o = offset;
++
++	return p->v.type == NANDFLASH && ioctl(p->fd, MEMGETBADBLOCK, &o) > 0;
++}
++
++/* First word of an erase block, or of its OOB area if the block is empty */
++static int mtd_block_magic(struct mtd_volume *p, __u64 offset, __u32 *magic)
++{
++	struct mtd_oob_buf oob = {
++		.start = offset,
++		.length = sizeof(*magic),
++		.ptr = (void *)magic,
++	};
++
++	if (pread(p->fd, magic, sizeof(*magic), offset) != sizeof(*magic))
++		return -1;
++	if (*magic == ~0U)
++		ioctl(p->fd, MEMREADOOB, &oob);
++	*magic = __be32_to_cpu(*magic);
++
++	return 0;
++}
++
++static int mtd_is_jffs2(__u32 magic)
++{
++	return __be16_to_cpu(magic) == 0x1985 ||
++	       __be16_to_cpu(magic >> 16) == 0x1985;
++}
++
++/*
++ * NAND: the first block carries no marker. That is a new, empty volume - or one
++ * whose first block JFFS2 was erasing when the power went. In the second case the
++ * other blocks still hold the file system, and treating it as empty would copy
++ * the defaults over it at the end of boot.
++ */
++static int mtd_holds_jffs2(struct mtd_volume *p)
++{
++	__u64 offset;
++	__u32 magic;
++
++	for (offset = 0; offset < p->v.size; offset += p->v.block_size) {
++		if (mtd_block_bad(p, offset) || mtd_block_magic(p, offset, &magic))
++			continue;
++		if (mtd_is_jffs2(magic))
++			return 1;
++	}
++
++	return 0;
++}
++
+ static int mtd_volume_identify(struct volume *v)
+ {
+ 	struct mtd_volume *p = container_of(v, struct mtd_volume, v);;
++	__u64 first = 0;
+ 	__u32 deadc0de;
+ 	size_t sz;
+ 
+@@ -192,7 +245,11 @@
+ 		return -1;
+ 	}
+ 
+-	sz = read(p->fd, &deadc0de, sizeof(deadc0de));
++	/* JFFS2 skips bad blocks, so the marker is in the first good one */
++	while (first + v->block_size < v->size && mtd_block_bad(p, first))
++		first += v->block_size;
++
++	sz = pread(p->fd, &deadc0de, sizeof(deadc0de), first);
+ 
+ 	if (sz != sizeof(deadc0de)) {
+ 		ULOG_ERR("reading %s failed: %m\n", v->name);
+@@ -201,7 +258,7 @@
+ 
+ 	if (deadc0de == ~0) {
+ 		struct mtd_oob_buf oob = {
+-			.start = 0,
++			.start = first,
+ 			.length = sizeof(deadc0de),
+ 			.ptr = (void *)&deadc0de,
+ 		};
+@@ -225,6 +282,12 @@
+ 		return FS_JFFS2;
+ 	}
+ 
++	if (v->type == NANDFLASH && mtd_holds_jffs2(p)) {
++		ULOG_WARN("%s: no marker in the first block, but there is a jffs2 file system\n",
++			  v->name);
++		return FS_JFFS2;
++	}
++
+ 	return FS_NONE;
+ }
+ 
+--- a/libfstools/overlay.c
++++ b/libfstools/overlay.c
+@@ -197,6 +197,8 @@
+ 		return -1;
+ 	}
+ 	selinux_restorecon(OVERLAYDIR);
++	/* a power cut before the copy is complete: start over at the next boot */
++	fs_state_set(OVERLAYDIR, FS_STATE_PENDING);
+ 
+ 	if (mount("none", "/", NULL, MS_NOATIME | MS_REMOUNT, 0)) {
+ 		ULOG_ERR("failed - mount -o remount,ro none: %m\n");
+@@ -423,17 +425,46 @@
+ int fs_state_set(const char *dir, enum fs_state state)
+ {
+ 	char valstr[16];
+-	char *path;
++	char *path, *tmp;
+ 
+ 	if (fs_state_get(dir) == state)
+ 		return 0;
+ 
+ 	path = alloca(strlen(dir) + 1 + sizeof("/.fs_state"));
+ 	sprintf(path, "%s/.fs_state", dir);
+-	unlink(path);
++	tmp = alloca(strlen(path) + sizeof(".new"));
++	sprintf(tmp, "%s.new", path);
+ 	snprintf(valstr, sizeof(valstr), "%d", state);
+ 
+-	return symlink(valstr, path);
++	/* never without a state: "unknown" is taken for "not set up" */
++	unlink(tmp);
++	if (symlink(valstr, tmp))
++		return -1;
++
++	return rename(tmp, path);
++}
++
++/* 0: nothing was ever stored in this overlay */
++static int overlay_has_files(const char *overlay_mp)
++{
++	char path[64];
++	struct dirent *d;
++	int found = 0;
++	DIR *dir;
++
++	snprintf(path, sizeof(path), "%s/upper", overlay_mp);
++	dir = opendir(path);
++	if (!dir)
++		return errno != ENOENT;
++
++	errno = 0;
++	while (!found && (d = readdir(dir)))
++		found = strcmp(d->d_name, ".") && strcmp(d->d_name, "..");
++	if (errno)
++		found = 1;
++	closedir(dir);
++
++	return found;
+ }
+ 
+ 
+@@ -467,6 +498,14 @@
+ 
+ 	switch (fs_state_get(overlay_mp)) {
+ 	case FS_STATE_UNKNOWN:
++		/* An interrupted setup leaves "pending" behind. Files without
++		 * any state mean that the state was lost, not the files.
++		 */
++		if (overlay_has_files(overlay_mp)) {
++			ULOG_WARN("overlay state lost, keeping the files\n");
++			fs_state_set(overlay_mp, FS_STATE_READY);
++			break;
++		}
+ 		fs_state_set(overlay_mp, FS_STATE_PENDING);
+ 		if (fs_state_get(overlay_mp) != FS_STATE_PENDING) {
+ 			ULOG_ERR("unable to set filesystem state\n");
+@@ -475,6 +514,8 @@
+ 	case FS_STATE_PENDING:
+ 		ULOG_INFO("overlay filesystem has not been fully initialized yet\n");
+ 		overlay_delete(overlay_mp, true);
++		/* that took the mark away as well */
++		fs_state_set(overlay_mp, FS_STATE_PENDING);
+ 		break;
+ 	case FS_STATE_READY:
+ 		break;
+@@ -484,7 +525,7 @@
+ 	ULOG_INFO("switching to %s overlay\n", fs_name);
+ 	if (mount_move("/tmp", "", "/overlay") || fopivot("/overlay", "/rom")) {
+ 		ULOG_ERR("switching to %s failed - fallback to ramoverlay\n", fs_name);
+-		return ramoverlay();
++		return ramoverlay_recovery();
+ 	}
+ 
+ 	return 0;
