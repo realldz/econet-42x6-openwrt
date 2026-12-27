@@ -1,0 +1,365 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] airoha-xpon/omci: exempt active OMCC from encryption and add O5 PLOAM/OMCI deactivation diagnostics
+
+Per ITU-T G.984.3 section 12.2, the OMCC GEM port is never encrypted,
+regardless of whether the OLT assigns GEM Port-ID 0, the ONU-ID, or
+another Port-ID. Previously gpon_cb_set_gem_encryption() only exempted
+port_id == 0, which could cause Nokia/ALCL OLTs announcing encrypt=3
+for a non-zero OMCC Port-ID to decrypt plaintext OMCI frames and
+deactivate the ONU ~3 s later.
+
+Also add targeted, low-rate O5 diagnostics without impacting hot paths:
+- Promote OMCC enable and GEM encryption updates to dev_info.
+- Log low-rate O5/control downstream PLOAMs addressed to broadcast or
+  this ONU via dev_info_ratelimited.
+- Record an 8-entry in-RAM ring of recent OMCI exchanges and log
+  non-zero OMCI results / control actions, plus a channel-down summary
+  with millisecond ages when the OMCI channel drops.
+
+No changes to R10 optical/laser safety, calibration, or the default-off
+en7523_allow_ext_preamble=false (0600) runtime parameter.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -510,6 +510,8 @@
+ 	DECLARE_BITMAP(service_gems, GPON_MAX_GEM_ID);
+ 	/* GEM ports the OLT made encrypted with Encrypted_Port-ID (PLOAM) */
+ 	DECLARE_BITMAP(encrypted_gems, GPON_MAX_GEM_ID);
++	/* Active OMCC GEM port ID, or U16_MAX when unconfigured. */
++	u16			omcc_gem_port_id;
+ 	bool			gpon_o5;
+ 	bool			omci_operational;
+ 	bool			netdev_link;
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1428,15 +1428,49 @@
+ 	}
+ }
+ 
++static bool gpon_ploam_log_o5_type(enum gpon_state st, u8 type)
++{
++	switch (type) {
++	case PLOAM_DOWN_DEACTIVATE_ONU_ID:
++	case PLOAM_DOWN_DISABLE_SN:
++	case PLOAM_DOWN_ENCRYPTED_PORT_ID:
++	case PLOAM_DOWN_REQUEST_PASSWORD:
++	case PLOAM_DOWN_REQUEST_KEY:
++	case PLOAM_DOWN_CONFIGURE_PORT_ID:
++	case PLOAM_DOWN_RANGING_ADJUSTMENT:
++	case PLOAM_DOWN_SLEEP_ALLOW:
++		return true;
++	case PLOAM_DOWN_RANGING_TIME:
++	case PLOAM_DOWN_POPUP:
++	case PLOAM_DOWN_KEY_SWITCHING_TIME:
++	case PLOAM_DOWN_SWIFT_POPUP:
++		return st >= GPON_O5_OPERATION;
++	default:
++		return false;
++	}
++}
++
+ static void gpon_process_ploam_queue(struct xpon_priv *priv)
+ {
+ 	struct ploam_msg msg;
+ 
+ 	while (gpon_ploam_rx_queue_pop(priv, &msg)) {
++		u8 onu = msg.value[0] >> 24;
++		u8 type = (msg.value[0] >> 16) & 0xff;
++		u8 my_onu = ploam_get_onu_id(priv->ploam);
++		enum gpon_state st = ploam_get_state(priv->ploam);
++
++		if ((onu == PLOAM_ONU_BCAST ||
++		     (my_onu != PLOAM_ONU_UNASSIGNED && onu == my_onu)) &&
++		    gpon_ploam_log_o5_type(st, type))
++			dev_info_ratelimited(priv->dev,
++					     "GPON PLOAM O5 RX: st=%u onu=%u type=%#04x words=%08x/%08x/%08x\n",
++					     st, onu, type, msg.value[0],
++					     msg.value[1], msg.value[2]);
++
+ 		dev_dbg(priv->dev,
+ 			"PLOAM RX: onu=%u type=%#04x words=%08x/%08x/%08x\n",
+-			msg.value[0] >> 24, (msg.value[0] >> 16) & 0xff,
+-			msg.value[0], msg.value[1], msg.value[2]);
++			onu, type, msg.value[0], msg.value[1], msg.value[2]);
+ 		ploam_handle_downstream(priv->ploam, &msg);
+ 	}
+ }
+@@ -1835,6 +1869,7 @@
+ 	int ret, tcont_ret;
+ 
+ 	if (!valid) {
++		priv->omcc_gem_port_id = U16_MAX;
+ 		gpon_write(priv, GPON_OMCI_ID, 0);
+ 		airoha_gpon_omci_set_channel(&priv->omci, gem_port_id, false);
+ 
+@@ -1865,10 +1900,13 @@
+ 		return ret;
+ 	}
+ 
+-	/* Honour OLT-announced OMCC encryption while keeping GEM 0 clear (ALCL). */
+-	ret = gpon_set_gem_port_hw(priv, gem_port_id, true,
+-				   gem_port_id && gem_port_id < GPON_MAX_GEM_ID &&
+-				   test_bit(gem_port_id, priv->encrypted_gems));
++	/*
++	 * Per ITU-T G.984.3 12.2, the OMCC is never encrypted regardless of
++	 * which GEM Port-ID the OLT assigns (0, ONU-ID, or another Port-ID).
++	 */
++	if (gem_port_id < GPON_MAX_GEM_ID)
++		__clear_bit(gem_port_id, priv->encrypted_gems);
++	ret = gpon_set_gem_port_hw(priv, gem_port_id, true, false);
+ 	if (ret) {
+ 		dev_err(priv->dev,
+ 			"failed to configure GPON OMCC GEM port %u: %d\n",
+@@ -1889,10 +1927,11 @@
+ 		return -EIO;
+ 	}
+ 
++	priv->omcc_gem_port_id = gem_port_id;
+ 	airoha_gpon_omci_set_channel(&priv->omci, gem_port_id, true);
+-	dev_dbg(priv->dev,
+-		"GPON OMCC datapath enabled: onu-id=%u tcont=0 gem=%u reg=%#08x\n",
+-		onu_id, gem_port_id, reg_val);
++	dev_info(priv->dev,
++		 "GPON OMCC datapath enabled: onu-id=%u tcont=0 gem=%u reg=%#08x\n",
++		 onu_id, gem_port_id, reg_val);
+ 	dev_dbg(priv->dev,
+ 		"GPON OMCC readback: omci=%#010x gem-status=%#010x tcont0-1=%#010x\n",
+ 		gpon_read(priv, GPON_OMCI_ID),
+@@ -1907,36 +1946,32 @@
+ 					u8 encrypt_mode)
+ {
+ 	struct xpon_priv *priv = hw_priv;
++	bool is_omcc = !port_id || port_id == priv->omcc_gem_port_id;
++	bool want_enc = !is_omcc && encrypt_mode == 3;
+ 	int ret;
+ 
+ 	/*
+-	 * The OMCC is never encrypted in GPON (G.984.3 12.2), but this
+-	 * Nokia/ALCL OLT announces encrypt=3 for GEM 0 as well as for the
+-	 * service ports. Honouring that on GEM 0 decrypts a plaintext OMCC and
+-	 * every OMCI frame fails, so the ONU never answers and the OLT
+-	 * deactivates it. Exempt GEM 0 and take the OLT at its word everywhere
+-	 * else: with the port left in the clear the service ports deliver
+-	 * high-entropy frames with random MACs and nonsense ethertypes, which
+-	 * is ciphertext handed up undecrypted.
++	 * The OMCC is never encrypted in GPON (G.984.3 12.2), even if an OLT
++	 * (e.g. Nokia/ALCL) announces encrypt=3 for GEM 0 or the active OMCC
++	 * Port-ID. Exempt both GEM 0 and the active OMCC Port-ID, and apply
++	 * encryption for all other service GEM ports.
+ 	 */
+-	{
+-		bool want_enc = port_id && encrypt_mode == 3;
+-
+-		ret = gpon_set_gem_port_hw(priv, port_id, true, want_enc);
+-		if (ret) {
+-			dev_err(priv->dev,
+-				"failed to update GEM port %u encryption: %d\n",
+-				port_id, ret);
+-			return;
+-		}
++	ret = gpon_set_gem_port_hw(priv, port_id, true, want_enc);
++	if (ret) {
++		dev_err(priv->dev,
++			"failed to update GEM port %u encryption: %d\n",
++			port_id, ret);
++		return;
++	}
++	if (port_id < GPON_MAX_GEM_ID) {
+ 		if (want_enc)
+ 			__set_bit(port_id, priv->encrypted_gems);
+ 		else
+ 			__clear_bit(port_id, priv->encrypted_gems);
+ 	}
+-	dev_dbg(priv->dev,
+-		"GPON GEM encryption update: port=%u mode=%u\n",
+-		port_id, encrypt_mode);
++	dev_info(priv->dev,
++		 "GPON GEM encryption update: port=%u mode=%u omcc=%u applied=%u\n",
++		 port_id, encrypt_mode, is_omcc, want_enc);
+ }
+ 
+ static void gpon_cb_set_alloc_id(void *hw_priv, u16 alloc_id, bool allocate)
+@@ -2899,6 +2934,7 @@
+ 	priv->omci_operational = false;
+ 	bitmap_zero(priv->service_gems, GPON_MAX_GEM_ID);
+ 	bitmap_zero(priv->encrypted_gems, GPON_MAX_GEM_ID);
++	priv->omcc_gem_port_id = U16_MAX;
+ 	mutex_unlock(&priv->link_state_lock);
+ 	gpon_refresh_netdev_link(priv, true);
+ 	dev_info(priv->dev, "GPON MAC stopped, state reset to %s\n",
+@@ -4533,6 +4569,7 @@
+ 	mutex_init(&priv->link_state_lock);
+ 	bitmap_zero(priv->service_gems, GPON_MAX_GEM_ID);
+ 	bitmap_zero(priv->encrypted_gems, GPON_MAX_GEM_ID);
++	priv->omcc_gem_port_id = U16_MAX;
+ 	memset(priv->tcont_alloc_id, 0xff, sizeof(priv->tcont_alloc_id));
+ 	memset(priv->tcont_entity_id, 0xff, sizeof(priv->tcont_entity_id));
+ 
+--- a/net/xpon/omci/internal.h
++++ b/net/xpon/omci/internal.h
+@@ -78,6 +78,17 @@
+ 	u8 reboot_source;
+ };
+ 
++#define OMCI_DIAG_RING_SIZE		8
++
++struct omci_diag_entry {
++	unsigned long jiffies;
++	u16 class_id;
++	u16 entity_id;
++	u8 action;
++	u8 result;
++	u8 flags;
++};
++
+ struct omci_agent {
+ 	/* Serializes configuration, MIB and transaction state. */
+ 	struct mutex lock;
+@@ -115,6 +126,10 @@
+ 	atomic64_t duplicates;
+ 	atomic64_t unsupported;
+ 	atomic64_t fake_responses;
++
++	struct omci_diag_entry diag_ring[OMCI_DIAG_RING_SIZE];
++	u32 diag_head;
++	u32 diag_count;
+ };
+ 
+ struct omci_device {
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -4333,11 +4333,14 @@
+ 	bool operational_changed = false;
+ 	bool channel_up;
+ 	bool ani_g_test;
++	u8 action = 0;
++	u8 res_code = OMCI_RESULT_SUCCESS;
+ 	int ret;
+ 
+ 	ret = omci_wire_decode(skb->data, skb->len, &request);
+ 	if (ret)
+ 		return;
++	action = request.message_type & 0x1f;
+ 	omci_agent_log_wire(odev, "RX", skb->data, skb->len);
+ 	ani_g_test = omci_agent_is_ani_g_test(&request);
+ 	request_hash = jhash(skb->data, skb->len, 0);
+@@ -4363,24 +4366,58 @@
+ 		memcpy(response, agent->last_response->data, response_len);
+ 		fake = agent->last_response_fake;
+ 		duplicate = true;
++		if (agent->diag_count)
++			res_code = agent->diag_ring[(agent->diag_head - 1) &
++						    (OMCI_DIAG_RING_SIZE - 1)].result;
+ 	} else {
++		bool has_result = action != OMCI_MSG_TYPE_MIB_UPLOAD &&
++				  action != OMCI_MSG_TYPE_MIB_UPLOAD_NEXT;
++
+ 		ret = omci_agent_build_response_locked(
+ 			odev, &request, content, content_capacity, &content_len,
+ 			&unsupported, &fake, &profile_changed);
+ 		if (!ret)
+ 			ret = omci_wire_encode_response(
+-				&request, request.message_type & 0x1f,
++				&request, action,
+ 				content, content_len, response, OMCI_MAX_PDU_LEN,
+ 				&response_len);
+ 		if (ret) {
+ 			mutex_unlock(&agent->lock);
+ 			goto out;
+ 		}
++		if (has_result && content_len > 0)
++			res_code = content[0];
+ 		omci_agent_cache_exchange_locked(agent, skb, response,
+ 						 response_len, fake);
+ 	}
++	agent->diag_ring[agent->diag_head & (OMCI_DIAG_RING_SIZE - 1)] =
++		(struct omci_diag_entry) {
++			.jiffies = jiffies,
++			.class_id = request.class_id,
++			.entity_id = request.entity_id,
++			.action = action,
++			.result = res_code,
++			.flags = (duplicate ? BIT(0) : 0) |
++				 (fake ? BIT(1) : 0) |
++				 (unsupported ? BIT(2) : 0),
++		};
++	agent->diag_head++;
++	agent->diag_count++;
+ 	mutex_unlock(&agent->lock);
+ 
++	if (res_code != OMCI_RESULT_SUCCESS || unsupported ||
++	    action == OMCI_MSG_TYPE_MIB_RESET ||
++	    action == OMCI_MSG_TYPE_REBOOT ||
++	    action == OMCI_MSG_TYPE_TEST ||
++	    action == OMCI_MSG_TYPE_START_SW_DOWNLOAD ||
++	    action == OMCI_MSG_TYPE_ACTIVATE_SW ||
++	    action == OMCI_MSG_TYPE_COMMIT_SW)
++		dev_info_ratelimited(odev->parent,
++				     "OMCI msg: action=%#04x class=%u entity=%#06x result=%u dup=%u fake=%u unsup=%u\n",
++				     action, request.class_id,
++				     request.entity_id, res_code, duplicate,
++				     fake, unsupported);
++
+ 	omci_agent_log_wire(odev, "TX", response, response_len);
+ 	ret = omci_device_xmit(odev, response, response_len);
+ 	if (!ret) {
+@@ -4463,6 +4500,9 @@
+ void omci_agent_channel_changed(struct omci_device *odev, bool valid)
+ {
+ 	struct omci_agent *agent = &odev->agent;
++	struct omci_diag_entry recent[OMCI_DIAG_RING_SIZE];
++	unsigned long now = jiffies;
++	u32 recent_cnt = 0;
+ 	bool operational_changed;
+ 
+ 	mutex_lock(&agent->lock);
+@@ -4472,6 +4512,19 @@
+ 	omci_agent_reset_table_snapshot_locked(agent);
+ 	agent->upload_index = 0;
+ 	if (!valid) {
++		if (agent->diag_count) {
++			u32 n = min_t(u32, agent->diag_count,
++				      OMCI_DIAG_RING_SIZE);
++			u32 start = agent->diag_head - n;
++			u32 i;
++
++			for (i = 0; i < n; i++)
++				recent[i] = agent->diag_ring[(start + i) &
++							     (OMCI_DIAG_RING_SIZE - 1)];
++			recent_cnt = n;
++			agent->diag_count = 0;
++			agent->diag_head = 0;
++		}
+ 		agent->alarm_sequence = 0;
+ 		omci_agent_clear_services_locked(odev);
+ 	} else {
+@@ -4479,6 +4532,27 @@
+ 	}
+ 	mutex_unlock(&agent->lock);
+ 
++	if (recent_cnt) {
++		u32 i;
++
++		dev_info(odev->parent,
++			 "OMCI channel down summary: rx=%lld resp=%lld dup=%lld unsup=%lld fake=%lld recent=%u\n",
++			 (long long)atomic64_read(&odev->rx_packets),
++			 (long long)atomic64_read(&agent->responses),
++			 (long long)atomic64_read(&agent->duplicates),
++			 (long long)atomic64_read(&agent->unsupported),
++			 (long long)atomic64_read(&agent->fake_responses),
++			 recent_cnt);
++		for (i = 0; i < recent_cnt; i++)
++			dev_info(odev->parent,
++				 "OMCI recent[%u]: age_ms=%u action=%#04x class=%u entity=%#06x result=%u flags=%#x\n",
++				 i,
++				 jiffies_to_msecs(now - recent[i].jiffies),
++				 recent[i].action, recent[i].class_id,
++				 recent[i].entity_id, recent[i].result,
++				 recent[i].flags);
++	}
++
+ 	if (operational_changed)
+ 		omci_agent_report_operational(odev, false);
+ }

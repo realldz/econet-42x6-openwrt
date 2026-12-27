@@ -1,0 +1,129 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: xPON centralized TX gate, shutdown, and optical alarm kill
+
+Fixes audit findings #2, #7, #14:
+- (#2) Keep TX_DISABLE asserted during phy_power_on() and defer xPON TX enable
+       until after gpon_prepare_hardware(), gpon_dev_init(), and SN programming.
+- (#7) Add .shutdown callbacks on both airoha-xpon-phy and airoha-xpon.
+- (#14) Gate tx_enable(true) on frontend ready/!tx_fault/calibrated and assert
+        TX_DISABLE immediately on high TX power/bias telemetry alarms.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -1586,8 +1586,22 @@
+ };
+ MODULE_DEVICE_TABLE(of, airoha_xpon_phy_of_match);
+ 
++static void airoha_xpon_phy_shutdown(struct platform_device *pdev)
++{
++	struct airoha_xpon_phy *priv = platform_get_drvdata(pdev);
++
++	if (!priv)
++		return;
++	WRITE_ONCE(priv->powered, false);
++	cancel_delayed_work_sync(&priv->ready_work);
++	airoha_xpon_phy_set_tx_gpio(priv, false);
++	airoha_xpon_phy_set_vcc_enabled(priv, false);
++}
++
+ static struct platform_driver airoha_xpon_phy_driver = {
+ 	.probe = airoha_xpon_phy_probe,
++	.remove = airoha_xpon_phy_shutdown,
++	.shutdown = airoha_xpon_phy_shutdown,
+ 	.driver = {
+ 		.name = "airoha-xpon-phy",
+ 		.of_match_table = airoha_xpon_phy_of_match,
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -173,6 +173,20 @@
+ 		}
+ 	}
+ 
++	if (enable && priv->frontend) {
++		struct optical_frontend_state st = {};
++
++		ret = optical_frontend_get_state(priv->frontend, &st);
++		if (ret || !st.ready || st.tx_fault ||
++		    (!xpon_allow_uncalibrated && !st.calibrated)) {
++			dev_warn(priv->dev,
++				 "refusing xPON TX enable (ret=%d ready=%u tx_fault=%u cal=%u)\n",
++				 ret, st.ready, st.tx_fault, st.calibrated);
++			airoha_xpon_phy_set_tx_enable(priv->phy, false);
++			return ret ? ret : -EACCES;
++		}
++	}
++
+ 	if (priv->frontend) {
+ 		ret = optical_frontend_tx_enable(priv->frontend, enable);
+ 		if (ret != -EOPNOTSUPP && ret) {
+@@ -2259,6 +2273,13 @@
+ 	if (optical.valid & OPTICAL_FRONTEND_TELEMETRY_F_ALARMS) {
+ 		telemetry->bosa_alarms = optical.alarms;
+ 		telemetry->valid |= OMCI_TELEMETRY_F_BOSA_ALARMS;
++		if (optical.alarms & (OPTICAL_FRONTEND_ALARM_TX_HIGH_POWER |
++				      OPTICAL_FRONTEND_ALARM_TX_HIGH_BIAS)) {
++			dev_crit(priv->dev,
++				 "optical TX alarm 0x%x; asserting TX_DISABLE\n",
++				 optical.alarms);
++			airoha_xpon_tx_enable(priv, false);
++		}
+ 	}
+ 
+ 	return 0;
+@@ -2590,10 +2611,8 @@
+ 				dev_info(priv->dev,
+ 					 "preserving frontend-provisioned GPON TX timing\n");
+ 		} else {
+-			ret = airoha_xpon_tx_enable(priv, true);
+-			if (ret)
+-				goto err_stop_phy;
+-			ret = airoha_xpon_tx_rearm(priv->dev, priv->frontend);
++			/* Defer TX enable until MAC hardware init and SN regs finish below. */
++			ret = airoha_xpon_tx_enable(priv, false);
+ 			if (ret)
+ 				goto err_stop_phy;
+ 		}
+@@ -2613,6 +2632,21 @@
+ 	}
+ 
+ 	gpon_set_serial_number_regs(priv);
++
++	if (!READ_ONCE(priv->gpon_fail_closed) &&
++	    !priv->match_data->gpon_rearm_tx_on_overhead) {
++		ret = airoha_xpon_tx_enable(priv, true);
++		if (ret) {
++			gpon_set_fe_datapath(priv, false);
++			goto err_stop_phy;
++		}
++		ret = airoha_xpon_tx_rearm(priv->dev, priv->frontend);
++		if (ret) {
++			airoha_xpon_tx_enable(priv, false);
++			gpon_set_fe_datapath(priv, false);
++			goto err_stop_phy;
++		}
++	}
+ 	gpon_load_aes_shadow(priv, priv->aes_key, 0);
+ 
+ 	/*
+@@ -4907,9 +4941,19 @@
+ };
+ MODULE_DEVICE_TABLE(of, airoha_xpon_of_match);
+ 
++static void airoha_xpon_shutdown(struct platform_device *pdev)
++{
++	struct xpon_priv *priv = platform_get_drvdata(pdev);
++
++	if (!priv)
++		return;
++	airoha_xpon_tx_enable(priv, false);
++}
++
+ static struct platform_driver airoha_xpon_driver = {
+ 	.probe = airoha_xpon_probe,
+ 	.remove = airoha_xpon_remove,
++	.shutdown = airoha_xpon_shutdown,
+ 	.driver = {
+ 		.name = "airoha-xpon",
+ 		.of_match_table = airoha_xpon_of_match,

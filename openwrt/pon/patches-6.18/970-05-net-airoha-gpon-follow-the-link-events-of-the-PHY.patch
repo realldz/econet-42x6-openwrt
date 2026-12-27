@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:15:50 +0700
+Subject: [PATCH] net: airoha: gpon: follow the link events of the PHY
+
+Run the link work when the PHY reports a change instead of waiting for the
+next poll, so that O6 and O1 begin within a millisecond of a loss.
+
+If the PHY saw light outside a burst, hold the state machine in O7. A hold
+of the ONU itself, for this or for a missing serial number or calibration,
+is now separate from an emergency stop by the OLT: Disable_Serial_Number
+could lift it before.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_ploam.c | 11 +++++++--
+ drivers/net/ethernet/airoha/airoha_xpon.c  | 26 +++++++++++++++++++---
+ drivers/net/ethernet/airoha/airoha_xpon.h  |  2 ++
+ 3 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.c b/drivers/net/ethernet/airoha/airoha_ploam.c
+index 0d612bc..75db0cb 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -32,6 +32,8 @@ struct ploam_priv {
+ 	enum gpon_state		state;
+ 	u8			onu_id;
+ 	bool			emergency_state;
++	/* O7 for a reason of our own: the OLT cannot lift it. */
++	bool			hold;
+ 
+ 	u8			sn[8];
+ 	u8			passwd[10];
+@@ -358,6 +360,8 @@ static void handle_disable_sn(struct ploam_priv *pp,
+ 		    (mode == PLOAM_DISABLE_PARTICIPATE &&
+ 		     memcmp(&c[1], pp->sn, 8) == 0)) {
+ 			pp->emergency_state = false;
++			if (pp->hold)
++				return;
+ 			/*
+ 			 * Activation starts over from O2, without the ONU-ID,
+ 			 * the equalization delay or the PLOAM history of the
+@@ -643,6 +647,7 @@ void ploam_reset(struct ploam_priv *pp)
+ 	pp->eqd                  = 0;
+ 	pp->dedup_prev_valid     = false;
+ 	pp->dedup_same_cnt       = 0;
++	pp->hold                 = false;
+ 	/* emergency_state is sticky: only cleared by Disable_SN PARTICIPATE */
+ }
+ 
+@@ -662,11 +667,13 @@ void ploam_start(struct ploam_priv *pp)
+ 
+ /*
+  * Hold GPON upstream dark in O7 without setting the OLT-owned sticky
+- * emergency_state flag (used for fail-closed identity/calibration gating
+- * and rapid Deactivate_ONU-ID backoff; OLT Disable_SN still dominates).
++ * emergency_state flag (used for fail-closed identity/calibration gating,
++ * a transmitter that emits outside its bursts and rapid Deactivate_ONU-ID
++ * backoff). Only ploam_reset() ends it: the OLT does not know the reason.
+  */
+ void ploam_enter_hold_o7(struct ploam_priv *pp)
+ {
++	pp->hold = true;
+ 	ploam_set_state(pp, GPON_O7_EMERGENCY_STOP);
+ }
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index bd6173b..7372f26 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -95,7 +95,7 @@ static bool gpon_check_tx_prereqs(struct xpon_priv *priv,
+ 		*serial_ok = sn_ok;
+ 	if (cal_ok)
+ 		*cal_ok = bob_ok;
+-	return sn_ok && bob_ok;
++	return sn_ok && bob_ok && !READ_ONCE(priv->phy_rogue);
+ }
+ 
+ /* Linux 6.18 replaced from_timer() with timer_container_of().
+@@ -2665,6 +2665,16 @@ static const struct ploam_ops gpon_ploam_ops = {
+  * Enable / disable
+  * -------------------------------------------------------------------- */
+ 
++/* Called with a spinlock held, possibly from the PHY interrupt. */
++static void gpon_phy_event(void *data, enum airoha_xpon_phy_event event)
++{
++	struct xpon_priv *priv = data;
++
++	if (event == AIROHA_XPON_PHY_EVENT_ROGUE)
++		WRITE_ONCE(priv->phy_rogue, true);
++	mod_delayed_work(priv->fsm_wq, &priv->phy_link_work, 0);
++}
++
+ /* An unreadable link counts as up, so that it cannot keep the FSM in O1. */
+ static bool gpon_phy_link(struct xpon_priv *priv)
+ {
+@@ -2751,8 +2761,8 @@ static int gpon_enable(struct xpon_priv *priv)
+ 			if (ret)
+ 				goto err_stop_phy;
+ 			dev_warn(priv->dev,
+-				 "GPON fail-closed in O7 (TX dark): serial_ok=%u bob_cal_ok=%u (provision real GPON SN and valid BoB calibration to enable TX)\n",
+-				 sn_ok, cal_ok);
++				 "GPON fail-closed in O7 (TX dark): serial_ok=%u bob_cal_ok=%u rogue=%u (provision real GPON SN and valid BoB calibration to enable TX)\n",
++				 sn_ok, cal_ok, READ_ONCE(priv->phy_rogue));
+ 		} else if (priv->match_data->gpon_rearm_tx_on_overhead) {
+ 			ret = airoha_xpon_tx_enable(priv, false);
+ 			if (ret)
+@@ -2861,6 +2871,7 @@ static int gpon_enable(struct xpon_priv *priv)
+ 		ploam_start(priv->ploam);
+ 	WRITE_ONCE(priv->phy_link_known, false);
+ 	priv->regwd_since = jiffies;
++	airoha_xpon_phy_set_event_handler(priv->phy, gpon_phy_event, priv);
+ 	mod_delayed_work(priv->fsm_wq, &priv->phy_link_work, 0);
+ 
+ 	/* Vendor gpon_INT_init() clears W1C status before unmasking the MAC. */
+@@ -2955,6 +2966,7 @@ static void gpon_disable(struct xpon_priv *priv)
+ 	timer_delete_sync(&priv->ber_timer);
+ 	pr_info("M12-l: AFTER timer_delete_sync (OK)\n");
+ 	pr_info("M12-m: before cancel phy_link_work\n");
++	airoha_xpon_phy_set_event_handler(priv->phy, NULL, NULL);
+ 	if (current_work() == &priv->phy_link_work.work)
+ 		cancel_delayed_work(&priv->phy_link_work);
+ 	else
+@@ -3164,6 +3176,14 @@ static void airoha_xpon_phy_link_work_fn(struct work_struct *work)
+ 	    READ_ONCE(priv->mac_enabled)) {
+ 		enum gpon_state st = ploam_get_state(priv->ploam);
+ 
++		if (READ_ONCE(priv->phy_rogue) &&
++		    st != GPON_O7_EMERGENCY_STOP) {
++			WRITE_ONCE(priv->gpon_fail_closed, true);
++			dev_crit(priv->dev,
++				 "GPON held in O7: the transmitter sent light outside a burst\n");
++			ploam_enter_hold_o7(priv->ploam);
++			st = GPON_O7_EMERGENCY_STOP;
++		}
+ 		if (!link && st == GPON_O5_OPERATION) {
+ 			dev_warn(priv->dev,
+ 				 "GPON synchronization lost in O5, stopping upstream PLOAM\n");
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index c1f9a1e..bb0227a 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -417,6 +417,8 @@ struct xpon_priv {
+ 	bool			gpon_o7_tx_off;
+ 	/* Fail-closed O7 hold: waiting for valid serial + BoB calibration */
+ 	bool			gpon_fail_closed;
++	/* The PHY saw light outside a burst and keeps the transmitter off */
++	bool			phy_rogue;
+ 	unsigned long		o5_since;
+ 	u8			quick_deacts;
+ 	unsigned long		regwd_since;

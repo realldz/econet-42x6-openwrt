@@ -1,0 +1,31 @@
+From: Cristian Papa <pcristian292@gmail.com>
+Subject: [PATCH] net: airoha: xpon: ploam: forget duplicates when entering O6
+
+The OLT sends every downstream PLOAM three times and the filter passes the
+first of each run of three, before the handler looks at the state. A Popup copy
+that arrives while the FSM is still in O5 is ignored but still counted, so the
+copies that arrive in O6 are dropped as duplicates. TO2 then expires and the ONU
+goes through a full activation, although the OLT had sent it back to O5.
+
+Start with an empty filter in O6.
+
+[ported to the airoha_ploam.c of this tree from the airoha_all commit
+ cb9d93420 ("net: xpon: ploam: forget duplicates when entering O6")]
+
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -766,8 +766,13 @@
+ 	/* LOS while operational: transition to O6 (popup state).
+ 	 * The TO2 timer in the hardware layer will reset to O1 if no
+ 	 * Popup / Swift_Popup is received within 100 ms. */
+-	if (pp->state == GPON_O5_OPERATION)
++	if (pp->state == GPON_O5_OPERATION) {
++		/* A Popup copy that came while still in O5 was ignored but
++		 * counted: it must not make the next ones look like repeats.
++		 */
++		pp->dedup_prev_valid = false;
+ 		ploam_set_state(pp, GPON_O6_POPUP);
++	}
+ }
+ 
+ enum gpon_state ploam_get_state(const struct ploam_priv *pp)

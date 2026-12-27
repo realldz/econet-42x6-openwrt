@@ -1,0 +1,217 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: xPON R10 GPON laser-safety and FSM/HW consistency
+
+Builds on R9 (950-12..950-17). Audit findings GPON-01..GPON-06:
+
+- GPON-01: keep TX_DISABLE asserted throughout airoha_xpon_phy_power_on();
+           release only via the centralized airoha_xpon_tx_enable() gate.
+- GPON-02: count only rearms that follow an ACTUAL hardware rogue-ONU latch
+           toward the >=3 auto-rearm lockout (benign bring-up/LOS/watchdog
+           rearms no longer accumulate); hardware rogue protection preserved.
+- GPON-03: registration watchdog does not restart the PON while the optical
+           frontend has a latched tx_fault (needs explicit rearm).
+- GPON-04: en7571_quiesce() does not report confirmed TX-off when the DCL
+           stop (I2C) fails; it latches the fault instead.
+- GPON-05: optical over-power/over-bias alarm streak accrues on the alarm
+           condition itself, not gated on tx_enabled, so the EN7571 latch and
+           the xPON telemetry kill (950-16) stay synchronized.
+- GPON-06: check DCL stop/start return codes in the ADC single-CL recovery.
+
+GPON-07 (valid calibration required in production) is already enforced by R9:
+xpon_allow_uncalibrated defaults to false and en7571_op_tx_enable() refuses
+TX unconditionally when !bob_valid; no code change needed.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -1351,7 +1351,13 @@
+ 	if (ret)
+ 		goto err_power;
+ 
+-	airoha_xpon_phy_set_tx_gpio(priv, true);
++	/*
++	 * GPON-01 (R10): do NOT release TX_DISABLE here. Keep the optical
++	 * transmitter gated throughout phy_power_on(); it is released only by
++	 * the centralized airoha_xpon_tx_enable() path (which drives
++	 * airoha_xpon_phy_set_tx_enable(true) last) after the MAC, PHY and
++	 * optical-frontend calibration/safety checks have all passed.
++	 */
+ 
+ 	WRITE_ONCE(priv->powered, true);
+ 	priv->ready_reported = false;
+--- a/drivers/net/optical/airoha/en7571_main.c
++++ b/drivers/net/optical/airoha/en7571_main.c
+@@ -376,8 +376,23 @@
+ {
+ 	int ret;
+ 
+-	priv->lddla.tx_enabled = false;
+ 	ret = en7571_dcl_stop(priv);
++	if (ret) {
++		/*
++		 * GPON-04 (R10): the DCL stop (I2C) failed, so the real
++		 * EN7571 transmitter state is UNCONFIRMED. Do not pretend TX
++		 * is safely off: record the I2C failure and latch the fault so
++		 * nothing auto-re-enables TX until an explicit verified rearm.
++		 * The board TX_DISABLE GPIO is gated independently at the xPON
++		 * PHY layer by airoha_xpon_tx_enable(false).
++		 */
++		priv->lddla.i2c_failed = true;
++		priv->lddla.tx_fault_latched = true;
++		dev_crit(priv->lddla.dev,
++			 "EN7571 DCL stop failed (%d); TX state UNCONFIRMED, latching fault\n",
++			 ret);
++	}
++	priv->lddla.tx_enabled = false;
+ 	en7571_link_reg(priv, false);
+ 	return ret;
+ }
+@@ -436,7 +451,44 @@
+ 		return ret;
+ 	}
+ 
+-	lddla->rogue_clear_count++;
++	/*
++	 * GPON-02 (R10): only a rearm that follows an ACTUAL hardware
++	 * rogue-ONU latch counts toward the auto-rearm lockout, so benign
++	 * bring-up / LOS-recovery / watchdog rearms never accumulate.
++	 */
++	{
++		u32 rogue_sts = 0;
++
++		ret = lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue_sts);
++		if (ret) {
++			/*
++			 * R10-01: the rogue-ONU latch state is UNKNOWN (I2C read
++			 * failed). Fail closed -- latch TX off and return rather
++			 * than clearing and re-arming into an unverified state.
++			 */
++			lddla->i2c_failed = true;
++			lddla->tx_fault_latched = true;
++			dev_crit(lddla->dev,
++				 "EN7571 rogue-status read failed (%d); latching TX off\n",
++				 ret);
++			en7571_quiesce(priv);
++			return ret;
++		}
++		if (rogue_sts & EN7571_ROGUE_ONU_STATUS_MASK) {
++			/*
++			 * R10-04: a genuine rogue-ONU latch. Lock out on the 3rd
++			 * strike -- before a 3rd re-arm into the rogue condition.
++			 */
++			if (++lddla->rogue_clear_count >= 3) {
++				dev_crit(lddla->dev,
++					 "EN7571 rogue-ONU latched %u times; locking TX off\n",
++					 lddla->rogue_clear_count);
++				lddla->tx_fault_latched = true;
++				en7571_quiesce(priv);
++				return -EPERM;
++			}
++		}
++	}
+ 	ret = en7571_rogue_clear(priv);
+ 	if (ret) {
+ 		lddla->i2c_failed = true;
+--- a/drivers/net/optical/airoha/en7571_txrx.c
++++ b/drivers/net/optical/airoha/en7571_txrx.c
+@@ -698,8 +698,15 @@
+ 	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_BIAS, b < EN7571_TX_BIAS_LOW_THLD);
+ 	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_BIAS, high_bias);
+ 
+-	/* Directly latch and halt TX after 2 consecutive high-power/bias trips. */
+-	if (priv->lddla.tx_enabled && (high_pwr || high_bias)) {
++	/*
++	 * Directly latch and halt TX after 2 consecutive high-power/bias trips.
++	 * GPON-05 (R10): accrue the streak on the ALARM CONDITION itself, not
++	 * gated on tx_enabled. Otherwise, when the xPON telemetry layer (950-16)
++	 * pre-emptively drops TX on the first trip, tx_enabled clears, the streak
++	 * resets, the latch threshold is never reached, and TX could auto-recover
++	 * while the over-power / over-bias cause is still present.
++	 */
++	if (high_pwr || high_bias) {
+ 		if (++priv->lddla.tx_alarm_streak >= 2) {
+ 			priv->lddla.tx_fault_latched = true;
+ 			priv->lddla.tx_enabled = false;
+--- a/drivers/net/optical/airoha/en7571_adcloop.c
++++ b/drivers/net/optical/airoha/en7571_adcloop.c
+@@ -433,11 +433,31 @@
+ /* Switch to single-closed-loop mode (freeze MPDH, reset the loop). */
+ void en7571_single_cl_mode(struct en7571_priv *priv)
+ {
+-	en7571_dcl_stop(priv);
++	int ret;
++
++	/*
++	 * GPON-06 (R10): DCL stop/start drive the laser control loop over I2C;
++	 * a silent failure here leaves the loop in an inconsistent state. Check
++	 * the return codes and record an I2C failure so the frontend reports
++	 * not-ready instead of continuing with an unknown laser-loop state.
++	 */
++	ret = en7571_dcl_stop(priv);
++	if (ret) {
++		priv->lddla.i2c_failed = true;
++		dev_warn(priv->lddla.dev,
++			 "EN7571 single-CL: DCL stop failed (%d)\n", ret);
++		return;
++	}
+ 	en7571_mpdh_stepsize(priv, false);
+ 	en7571_hw_reset(priv);
+-	if (priv->lddla.tx_enabled && !priv->lddla.tx_fault_latched)
+-		en7571_dcl_start(priv);
++	if (priv->lddla.tx_enabled && !priv->lddla.tx_fault_latched) {
++		ret = en7571_dcl_start(priv);
++		if (ret) {
++			priv->lddla.i2c_failed = true;
++			dev_warn(priv->lddla.dev,
++				 "EN7571 single-CL: DCL restart failed (%d)\n", ret);
++		}
++	}
+ }
+ 
+ /* Force both phases open-loop (or release them) via P0/P1_PWR_CTRL_CS3. */
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -3028,10 +3028,38 @@
+ 				priv->regwd_limit_ms = min(priv->regwd_limit_ms * 2,
+ 							   (unsigned int)GPON_REGWD_MAX_MS);
+ 				priv->regwd_restarts++;
+-				if (READ_ONCE(priv->started) &&
+-				    READ_ONCE(priv->optical_active))
+-					mod_delayed_work(priv->fsm_wq,
+-							 &priv->restart_work, 0);
++				/*
++				 * GPON-03 (R10): don't fight a latched optical TX
++				 * fault. If the frontend has latched tx_fault (EN7571
++				 * rogue / alarm / I2C lockout), a PON restart cannot
++				 * clear it and would only churn; it needs an explicit
++				 * rearm. Skip the restart while the fault is latched.
++				 */
++				{
++					struct optical_frontend_state fe = {};
++					bool skip_restart = false;
++
++					if (priv->frontend) {
++						int gret = optical_frontend_get_state(priv->frontend, &fe);
++
++						/*
++						 * R10-02: fail closed. A latched tx_fault OR an
++						 * unreadable frontend state means a PON restart
++						 * would churn against an unresolved optical fault.
++						 */
++						skip_restart = gret || fe.tx_fault;
++						if (skip_restart)
++							dev_crit(priv->dev,
++								 "GPON watchdog: optical TX fault latched or unreadable (ret=%d fault=%u); not restarting until rearm\n",
++								 gret, fe.tx_fault);
++					}
++
++					if (!skip_restart &&
++					    READ_ONCE(priv->started) &&
++					    READ_ONCE(priv->optical_active))
++						mod_delayed_work(priv->fsm_wq,
++								 &priv->restart_work, 0);
++				}
+ 			}
+ 		}
+ 	}

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:24:39 +0700
+Subject: [PATCH] net: airoha: gpon: clear the ONU-ID in one place
+
+The interrupt handler stores the ONU-ID and O4 before the state machine
+sees the message. When the light goes in that moment the state machine
+starts again from O1, but the register could keep the old ONU-ID until the
+next Assign_ONU-ID. Clear it whenever a state without an ONU-ID begins.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 9f1cec1..c93d487 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -2524,7 +2524,13 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 				 ret);
+ 	}
+ 
+-	/* Keep the hardware activation state in sync with the PLOAM FSM. */
++	/*
++	 * Keep the hardware activation state in sync with the PLOAM FSM. The
++	 * interrupt handler may have stored an ONU-ID already for a session
++	 * that ends here, so no state without an ONU-ID may leave one behind.
++	 */
++	if (state < GPON_O4_RANGING || state == GPON_O7_EMERGENCY_STOP)
++		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
+ 	gpon_write(priv, GPON_ACTIVATION_ST, state & 0x7);
+ 	gpon_bip_set_active(priv, state == GPON_O5_OPERATION);
+ 	dev_info_ratelimited(priv->dev,
+@@ -2652,16 +2658,10 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 		} else {
+ 			priv->gpon_o7_tx_off = true;
+ 		}
+-		/*
+-		 * Drop the ONU-ID, as the TO1 return to O2 does: the next
+-		 * activation gets a new one from the OLT.
+-		 */
+-		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
+ 		break;
+ 	case GPON_O1_INITIAL:
+ 		cancel_delayed_work(&priv->to1_work);
+ 		cancel_delayed_work(&priv->to2_work);
+-		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
+ 		/* O2 keeps the transmitter off; Upstream_Overhead rearms it. */
+ 		if (priv->match_data->gpon_rearm_tx_on_overhead) {
+ 			ret = airoha_xpon_tx_enable(priv, false);
+@@ -3348,7 +3348,6 @@ static void gpon_to1_work_fn(struct work_struct *work)
+ 		dev_warn(priv->dev,
+ 			 "GPON TO1 expired in O%d (%u/%u), returning to O2\n",
+ 			 (int)st, priv->to1_failures, GPON_TO1_MAX_RETRIES);
+-		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
+ 		ploam_reset(priv->ploam);
+ 		ploam_start(priv->ploam);
+ 		return;

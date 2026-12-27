@@ -13,10 +13,10 @@ diff -u -r a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/ai
 + *   echo 0 > /sys/module/airoha_xpon/parameters/xpon_stop_before_ploam
 + *   rmmod airoha_xpon && modprobe airoha_xpon
 + */
-+static bool xpon_stop_before_ploam = true;
++static bool xpon_stop_before_ploam = false;
 +module_param(xpon_stop_before_ploam, bool, 0644);
 +MODULE_PARM_DESC(xpon_stop_before_ploam,
-+		 "stop GPON bring-up before ploam_start (default 1, safe)");
++		 "stop GPON bring-up before ploam_start (default 0; set 1 for safe bring-up)");
 +
  /* Linux 6.18 replaced from_timer() with timer_container_of().
   * Keep the driver buildable on older kernel trees as well.

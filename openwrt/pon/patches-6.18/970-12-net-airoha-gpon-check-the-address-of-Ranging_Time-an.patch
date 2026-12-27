@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:22:10 +0700
+Subject: [PATCH] net: airoha: gpon: check the address of Ranging_Time and
+ Disable_SN
+
+Ranging_Time goes to one ONU and Disable_Serial_Number to all of them. The
+driver took either address for both, so a broadcast delay could move an ONU
+in O4 to O5. A comparison of all messages in all states with the vendor
+firmware showed this.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_ploam.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.c b/drivers/net/ethernet/airoha/airoha_ploam.c
+index d7e18d3..3e41808 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -318,12 +318,15 @@ static void handle_assign_onu_id(struct ploam_priv *pp,
+ }
+ 
+ /* PLOAM_DOWN_RANGING_TIME (0x04) — unicast */
+-static void handle_ranging_time(struct ploam_priv *pp,
++static void handle_ranging_time(struct ploam_priv *pp, u8 onu_id,
+ 				const u8 c[PLOAM_CONTENT_LEN])
+ {
+ 	u32 new_eqd;
+ 	u8 eqd_type;
+ 
++	/* A delay belongs to one ONU; no OLT can mean it for all of them. */
++	if (onu_id != pp->onu_id)
++		return;
+ 	if (pp->state != GPON_O4_RANGING && pp->state != GPON_O5_OPERATION)
+ 		return;
+ 
+@@ -367,13 +370,16 @@ static void handle_deactivate_onu(struct ploam_priv *pp, u8 onu_id)
+ }
+ 
+ /* PLOAM_DOWN_DISABLE_SN (0x06) — broadcast only */
+-static void handle_disable_sn(struct ploam_priv *pp,
++static void handle_disable_sn(struct ploam_priv *pp, u8 onu_id,
+ 			       const u8 c[PLOAM_CONTENT_LEN])
+ {
+ 	/* c[0]=mode, c[1..8]=SN */
+ 	bool own = !memcmp(&c[1], pp->sn, 8);
+ 	u8 mode = c[0];
+ 
++	if (onu_id != PLOAM_ONU_BCAST)
++		return;
++
+ 	if (mode == PLOAM_DISABLE_DENIED_ALL ||
+ 	    (mode == PLOAM_DISABLE_DENIED && own)) {
+ 		/* Also in O7: a hold of our own may end before the OLT agrees. */
+@@ -725,13 +731,13 @@ void ploam_handle_downstream(struct ploam_priv *pp,
+ 		handle_assign_onu_id(pp, onu_id, content);
+ 		break;
+ 	case PLOAM_DOWN_RANGING_TIME:
+-		handle_ranging_time(pp, content);
++		handle_ranging_time(pp, onu_id, content);
+ 		break;
+ 	case PLOAM_DOWN_DEACTIVATE_ONU_ID:
+ 		handle_deactivate_onu(pp, onu_id);
+ 		break;
+ 	case PLOAM_DOWN_DISABLE_SN:
+-		handle_disable_sn(pp, content);
++		handle_disable_sn(pp, onu_id, content);
+ 		break;
+ 	case PLOAM_DOWN_ENCRYPTED_PORT_ID:
+ 		handle_encrypted_port_id(pp, onu_id, type, content);

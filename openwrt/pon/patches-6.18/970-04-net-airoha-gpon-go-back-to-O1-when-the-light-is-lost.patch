@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:14:53 +0700
+Subject: [PATCH] net: airoha: gpon: go back to O1 when the light is lost
+ before O5
+
+G.984.3 ends the activation on a loss of signal or frame in O2, O3 and O4.
+The driver only reacted in O5, so a fibre that was pulled during ranging
+left the state machine waiting for TO1, and a unit without light sat in O2.
+
+Return to O1 and begin again when the PHY has a link. Ignore PLOAM in O1:
+Upstream_Overhead copies that arrived there made the first one in O2 look
+like a repeat.
+
+The registration watchdog counted runs of the link work. Use the time
+instead, the work also runs in between. Limit the messages that a bad line
+can repeat many times a second.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_ploam.c | 33 ++++++--
+ drivers/net/ethernet/airoha/airoha_xpon.c  | 93 ++++++++++++++--------
+ drivers/net/ethernet/airoha/airoha_xpon.h  |  2 +-
+ 3 files changed, 90 insertions(+), 38 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.c b/drivers/net/ethernet/airoha/airoha_ploam.c
+index 2f9f91f..0d612bc 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -676,6 +676,13 @@ void ploam_handle_downstream(struct ploam_priv *pp,
+ 	u8 onu_id, type;
+ 	u8 content[PLOAM_CONTENT_LEN];
+ 
++	/*
++	 * Nothing applies in O1. Leave the duplicate filter alone too, or the
++	 * first Upstream_Overhead in O2 may look like a repeat.
++	 */
++	if (pp->state == GPON_O1_INITIAL)
++		return;
++
+ 	ploam_unpack(msg, &onu_id, &type, content);
+ 
+ 	/* Drop messages not addressed to us */
+@@ -763,15 +770,31 @@ void ploam_notify_ber(struct ploam_priv *pp, u32 bip_count)
+ 
+ void ploam_notify_los(struct ploam_priv *pp)
+ {
+-	/* LOS while operational: transition to O6 (popup state).
+-	 * The TO2 timer in the hardware layer will reset to O1 if no
+-	 * Popup / Swift_Popup is received within 100 ms. */
+-	if (pp->state == GPON_O5_OPERATION) {
+-		/* A Popup copy that came while still in O5 was ignored but
++	switch (pp->state) {
++	case GPON_O2_STANDBY:
++	case GPON_O3_SERIAL_NUMBER:
++	case GPON_O4_RANGING:
++		/*
++		 * G.984.3: a loss of signal or frame before O5 ends the
++		 * activation. ploam_start() begins a new one, without the
++		 * ONU-ID of this one, when the light is back.
++		 */
++		ploam_reset(pp);
++		pp->ops->state_changed(pp->hw_priv, GPON_O1_INITIAL);
++		break;
++	case GPON_O5_OPERATION:
++		/*
++		 * The TO2 timer in the hardware layer will reset to O1 if no
++		 * Popup / Swift_Popup is received within 100 ms.
++		 *
++		 * A Popup copy that came while still in O5 was ignored but
+ 		 * counted: it must not make the next ones look like repeats.
+ 		 */
+ 		pp->dedup_prev_valid = false;
+ 		ploam_set_state(pp, GPON_O6_POPUP);
++		break;
++	default:
++		break;
+ 	}
+ }
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 50c57b7..bd6173b 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -2463,9 +2463,10 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 	/* Keep the hardware activation state in sync with the PLOAM FSM. */
+ 	gpon_write(priv, GPON_ACTIVATION_ST, state & 0x7);
+ 	gpon_bip_set_active(priv, state == GPON_O5_OPERATION);
+-	dev_info(priv->dev, "GPON state -> %s (%u), activation_reg=%#08x\n",
+-		 gpon_state_name(state), state,
+-		 gpon_read(priv, GPON_ACTIVATION_ST));
++	dev_info_ratelimited(priv->dev,
++			     "GPON state -> %s (%u), activation_reg=%#08x\n",
++			     gpon_state_name(state), state,
++			     gpon_read(priv, GPON_ACTIVATION_ST));
+ 	airoha_gpon_omci_set_state(&priv->omci, state);
+ 	if (priv->xpon) {
+ 		enum xpon_registration_state registration;
+@@ -2596,6 +2597,15 @@ static void gpon_cb_state_changed(void *hw_priv, enum gpon_state state)
+ 	case GPON_O1_INITIAL:
+ 		cancel_delayed_work(&priv->to1_work);
+ 		cancel_delayed_work(&priv->to2_work);
++		gpon_write(priv, GPON_ONU_ID, PLOAM_ONU_UNASSIGNED);
++		/* O2 keeps the transmitter off; Upstream_Overhead rearms it. */
++		if (priv->match_data->gpon_rearm_tx_on_overhead) {
++			ret = airoha_xpon_tx_enable(priv, false);
++			if (ret)
++				dev_warn(priv->dev,
++					 "failed to disable optical transmitter in GPON O1: %d\n",
++					 ret);
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -2655,6 +2665,15 @@ static const struct ploam_ops gpon_ploam_ops = {
+  * Enable / disable
+  * -------------------------------------------------------------------- */
+ 
++/* An unreadable link counts as up, so that it cannot keep the FSM in O1. */
++static bool gpon_phy_link(struct xpon_priv *priv)
++{
++	bool ready, los;
++
++	return airoha_xpon_phy_get_link_state(priv->phy, &ready, &los) ||
++	       (ready && !los);
++}
++
+ static int gpon_enable(struct xpon_priv *priv)
+ {
+ 	u32 fifo_depth, irq_mask, known, pending, unknown, wan_conf;
+@@ -2833,12 +2852,15 @@ static int gpon_enable(struct xpon_priv *priv)
+ 	 * Strict fail-closed gate: if serial or BoB calibration is missing,
+ 	 * hold the FSM in O7 with upstream TX dark indefinitely (no 60 s escape)
+ 	 * until runtime provisioning supplies valid identity and restarts GPON.
++	 * Otherwise the activation starts with the light: here when it is there
++	 * already, from the link work when it comes later.
+ 	 */
+ 	if (READ_ONCE(priv->gpon_fail_closed))
+ 		ploam_enter_hold_o7(priv->ploam);
+-	else
++	else if (gpon_phy_link(priv))
+ 		ploam_start(priv->ploam);
+ 	WRITE_ONCE(priv->phy_link_known, false);
++	priv->regwd_since = jiffies;
+ 	mod_delayed_work(priv->fsm_wq, &priv->phy_link_work, 0);
+ 
+ 	/* Vendor gpon_INT_init() clears W1C status before unmasking the MAC. */
+@@ -3096,20 +3118,20 @@ static void airoha_xpon_phy_link_work_fn(struct work_struct *work)
+ 		xpon_device_report_optical(priv->xpon, ready, los);
+ 
+ 	if (changed) {
+-		dev_info(priv->dev,
+-			 "%s digital PHY link %s: ready=%u LOS=%u\n",
+-			 airoha_xpon_mode_name(priv->mode),
+-			 link ? "up" : "down", ready, los);
++		dev_info_ratelimited(priv->dev,
++				     "%s digital PHY link %s: ready=%u LOS=%u\n",
++				     airoha_xpon_mode_name(priv->mode),
++				     link ? "up" : "down", ready, los);
+ 		if (priv->mode == AIROHA_XPON_MODE_GPON &&
+ 		    READ_ONCE(priv->mac_enabled))
+-			dev_info(priv->dev,
+-				 "GPON diag on link %s: gtc_cnt=%#010x act=%#08x int_st=%#08x int_en=%#08x ploam_fifo=%#08x\n",
+-				 link ? "up" : "down",
+-				 gpon_read(priv, GPON_DBG_RX_GTC_CNT),
+-				 gpon_read(priv, GPON_ACTIVATION_ST),
+-				 gpon_read(priv, GPON_INT_STATUS),
+-				 gpon_read(priv, GPON_INT_ENABLE),
+-				 gpon_read(priv, GPON_PLOAMd_FIFO_STS));
++			dev_info_ratelimited(priv->dev,
++					     "GPON diag on link %s: gtc_cnt=%#010x act=%#08x int_st=%#08x int_en=%#08x ploam_fifo=%#08x\n",
++					     link ? "up" : "down",
++					     gpon_read(priv, GPON_DBG_RX_GTC_CNT),
++					     gpon_read(priv, GPON_ACTIVATION_ST),
++					     gpon_read(priv, GPON_INT_STATUS),
++					     gpon_read(priv, GPON_INT_ENABLE),
++					     gpon_read(priv, GPON_PLOAMd_FIFO_STS));
+ 	}
+ 
+ 	/*
+@@ -3138,12 +3160,19 @@ static void airoha_xpon_phy_link_work_fn(struct work_struct *work)
+ 	    ploam_get_state(priv->ploam) == GPON_O5_OPERATION)
+ 		gpon_bip_poll(priv);
+ 
+-	if (!link && priv->mode == AIROHA_XPON_MODE_GPON &&
+-	    ploam_get_state(priv->ploam) == GPON_O5_OPERATION) {
+-		dev_warn(priv->dev,
+-			 "GPON synchronization lost in O5, stopping upstream PLOAM\n");
+-		timer_delete(&priv->ber_timer);
+-		ploam_notify_los(priv->ploam);
++	if (priv->mode == AIROHA_XPON_MODE_GPON &&
++	    READ_ONCE(priv->mac_enabled)) {
++		enum gpon_state st = ploam_get_state(priv->ploam);
++
++		if (!link && st == GPON_O5_OPERATION) {
++			dev_warn(priv->dev,
++				 "GPON synchronization lost in O5, stopping upstream PLOAM\n");
++			timer_delete(&priv->ber_timer);
++		}
++		if (!link)
++			ploam_notify_los(priv->ploam);
++		else if (st == GPON_O1_INITIAL)
++			ploam_start(priv->ploam);
+ 	}
+ 
+ 	/*
+@@ -3160,20 +3189,20 @@ static void airoha_xpon_phy_link_work_fn(struct work_struct *work)
+ 			priv->regwd_limit_ms = GPON_REGWD_MIN_MS;
+ 
+ 		if (st == GPON_O5_OPERATION) {
+-			priv->regwd_stuck_ms = 0;
++			priv->regwd_since = jiffies;
+ 			priv->regwd_limit_ms = GPON_REGWD_MIN_MS;
+ 		} else if (!link || st == GPON_O7_EMERGENCY_STOP ||
+ 			   READ_ONCE(priv->gpon_fail_closed)) {
+-			priv->regwd_stuck_ms = 0;
++			priv->regwd_since = jiffies;
+ 		} else {
+-			priv->regwd_stuck_ms += XPON_LINK_POLL_MS;
+-			if (priv->regwd_stuck_ms >= priv->regwd_limit_ms) {
++			if (time_after_eq(jiffies, priv->regwd_since +
++					  msecs_to_jiffies(priv->regwd_limit_ms))) {
+ 				dev_warn(priv->dev,
+ 					 "GPON optical signal present but stuck in %s for %u s; restarting PON (restart #%u)\n",
+ 					 gpon_state_name(st),
+-					 priv->regwd_stuck_ms / 1000,
++					 priv->regwd_limit_ms / 1000,
+ 					 priv->regwd_restarts + 1);
+-				priv->regwd_stuck_ms = 0;
++				priv->regwd_since = jiffies;
+ 				priv->regwd_limit_ms = min(priv->regwd_limit_ms * 2,
+ 							   (unsigned int)GPON_REGWD_MAX_MS);
+ 				priv->regwd_restarts++;
+@@ -3293,7 +3322,7 @@ static void gpon_to2_work_fn(struct work_struct *work)
+ 		 * the fibre is back.  An optical frontend has no such
+ 		 * notification, and gpon_disable() powered the PHY off, so
+ 		 * nothing would ever notice the light returning.  Restart once:
+-		 * the MAC then waits in O2 with the PHY powered and resumes
++		 * the MAC then waits in O1 with the PHY powered and resumes
+ 		 * when the fibre comes back.
+ 		 */
+ 		if (!priv->sfp_bus && READ_ONCE(priv->started) &&
+@@ -3370,9 +3399,9 @@ static void gpon_restart_work_fn(struct work_struct *work)
+ 			stopped = true;
+ 		}
+ 		gpon_apply_runtime_identity(priv, &identity);
+-	} else if (ploam_get_state(priv->ploam) != GPON_O1_INITIAL) {
+-		dev_warn(priv->dev,
+-			 "restarting GPON after Deactivate_ONU-ID from the OLT\n");
++	} else if (READ_ONCE(priv->mac_enabled)) {
++		dev_warn(priv->dev, "restarting GPON from %s\n",
++			 gpon_state_name(ploam_get_state(priv->ploam)));
+ 		gpon_disable(priv);
+ 		stopped = true;
+ 	}
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index 24eaeac..c1f9a1e 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -419,7 +419,7 @@ struct xpon_priv {
+ 	bool			gpon_fail_closed;
+ 	unsigned long		o5_since;
+ 	u8			quick_deacts;
+-	unsigned int		regwd_stuck_ms;
++	unsigned long		regwd_since;
+ 	unsigned int		regwd_limit_ms;
+ 	u32			regwd_restarts;
+ 	bool			phy_link_known;

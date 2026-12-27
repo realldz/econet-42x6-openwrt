@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:24:39 +0700
+Subject: [PATCH] net: airoha: gpon: do not shift a negative delay
+
+The correction of the equalization delay can be negative, and a left shift
+of a negative value is undefined in C. Multiply instead.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 331b966..9f1cec1 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1622,7 +1622,7 @@ static void gpon_cb_adjust_eqd_o5(void *hw_priv, u32 new_eqd)
+ 		a = (((int_byte_delay + (A & 3)) <= 3) ? 0 : 8) +
+ 		    (A - (A & 3)) - (A & 3);
+ 		{
+-			s64 next = (s64)priv->byte_delay + ((s64)a << 3);
++			s64 next = (s64)priv->byte_delay + (s64)a * 8;
+ 
+ 			if (next < 0 || next > U32_MAX) {
+ 				dev_err(priv->dev,
+@@ -1640,7 +1640,7 @@ static void gpon_cb_adjust_eqd_o5(void *hw_priv, u32 new_eqd)
+ 		a = ((int_byte_delay >= (A & 3)) ? 0 : 8) +
+ 		    (A - (A & 3)) - (A & 3);
+ 		{
+-			s64 next = (s64)priv->byte_delay - ((s64)a << 3);
++			s64 next = (s64)priv->byte_delay - (s64)a * 8;
+ 
+ 			if (next < 0 || next > U32_MAX) {
+ 				dev_err(priv->dev,

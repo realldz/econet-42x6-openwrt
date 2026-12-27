@@ -1,0 +1,172 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: xpon: R2 O3/O4/O5 PLOAM timing, bit-delay clear, recovery watchdog, and OMCC encryption
+
+Port AlphaWRT patches 0016, 0017, 0021, and 0024 onto the EN7523 airoha-xpon
+and phy-airoha-xpon stack:
+
+- (0017) Clear gpon_bit_delay_enable when resetting GPON PHY TX bit delay to 0.
+  (EN7523 already keeps BoB and TX_DISABLE armed across O2<->O3/O4/O5 with
+  GPON_ACTIVATION_ST=2 + PHY GPON_OPER_DISABLED suppressing O2 bursts, and
+  gates both dark in O1/O7.)
+- (0016) Program ONU-ID before transitioning to O4, accept Request_Password in
+  both O4 and O5, send 3x Acknowledge before Assign_Alloc-ID reconciliation, and
+  demote hot-path activation logs to dev_dbg.
+- (0021) Add stuck-registration recovery watchdog (120 s..960 s exponential
+  backoff, reset at O5; never fires in fail-closed O7 or OLT Disable_SN).
+- (0024) Honour OLT-announced OMCC encryption (Encrypted_Port-ID) when setting
+  up the OMCC GEM port while keeping GEM 0 clear for ALCL OLTs.
+
+Based on 0016 (Ifran Ali), 0017 (Matheus Sampaio Queiroga), 0021 and 0024
+(idiazraz) of AlphaWRT (https://github.com/idiazraz/gn630v-alphawrt, GPL-2.0).
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -583,7 +583,7 @@
+ 			    priv->soc->gpon_bit_delay_mask |
+ 			     priv->soc->gpon_bit_delay_enable,
+ 			    field_prep(priv->soc->gpon_bit_delay_mask, delay) |
+-			     priv->soc->gpon_bit_delay_enable);
++			     (delay ? priv->soc->gpon_bit_delay_enable : 0));
+ 	dev_dbg(priv->dev, "GPON PHY TX bit delay=%u reg=%#010x\n", delay,
+ 		airoha_xpon_phy_read(priv, priv->soc->gpon_bit_delay_reg));
+ 	return 0;
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -291,10 +291,10 @@
+ 	if (memcmp(&c[1], pp->sn, 8) != 0)
+ 		return;
+ 
+-	/* Transition to O4 first, then program the ONU-ID register */
+-	ploam_set_state(pp, GPON_O4_RANGING);
++	/* Program the ONU-ID register before entering O4 so the MAC accepts O4 ranging */
+ 	pp->onu_id = c[0];
+ 	pp->ops->set_onu_id(pp->hw_priv, pp->onu_id);
++	ploam_set_state(pp, GPON_O4_RANGING);
+ }
+ 
+ /* PLOAM_DOWN_RANGING_TIME (0x04) — unicast */
+@@ -404,7 +404,7 @@
+ {
+ 	if (onu_id != pp->onu_id)
+ 		return;
+-	if (pp->state == GPON_O5_OPERATION)
++	if (pp->state == GPON_O4_RANGING || pp->state == GPON_O5_OPERATION)
+ 		ploam_send_password(pp);
+ }
+ 
+@@ -427,8 +427,12 @@
+ 	/* c[2]=type: 0x01=allocate, 0xFF=deallocate */
+ 	allocate = (c[2] == 0x01);
+ 
++	/* Acknowledge before datapath reconciliation so OLT PLOAM timers do not stall */
++	ploam_make_dm_bytes(dm_bytes, onu_id, type, c);
++	ploam_send_ack(pp, type, dm_bytes);
+ 	if (alloc_id != pp->onu_id)
+ 		pp->ops->set_alloc_id(pp->hw_priv, alloc_id, allocate);
++	return;
+ 
+ send_ack:
+ 	ploam_make_dm_bytes(dm_bytes, onu_id, type, c);
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -345,6 +345,8 @@
+ #define GPON_DEACTIVATE_RESTART_MS	500
+ #define GPON_QUICK_DEACT_MS		60000
+ #define GPON_DEACT_BACKOFF_MS		60000
++#define GPON_REGWD_MIN_MS		120000
++#define GPON_REGWD_MAX_MS		960000
+ /* Coalesce a net/omci apply batch into one complete MAC/PHY restart. */
+ #define GPON_CONFIG_RESTART_DEBOUNCE_MS	250
+ #define XPON_LINK_POLL_MS		250
+@@ -415,6 +417,9 @@
+ 	bool			gpon_fail_closed;
+ 	unsigned long		o5_since;
+ 	u8			quick_deacts;
++	unsigned int		regwd_stuck_ms;
++	unsigned int		regwd_limit_ms;
++	u32			regwd_restarts;
+ 	bool			phy_link_known;
+ 	bool			phy_link_up;
+ 	struct xpon_device	*xpon;
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1451,7 +1451,7 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	dev_info(priv->dev, "GPON O4 EqD: byte_delay=%u bit_delay=%u\n",
++	dev_dbg(priv->dev, "GPON O4 EqD: byte_delay=%u bit_delay=%u\n",
+ 		 byte_delay, bit_delay);
+ 	priv->byte_delay = byte_delay;
+ 	priv->bit_delay  = bit_delay;
+@@ -1815,7 +1815,10 @@
+ 		return ret;
+ 	}
+ 
+-	ret = gpon_set_gem_port_hw(priv, gem_port_id, true, false);
++	/* Honour OLT-announced OMCC encryption while keeping GEM 0 clear (ALCL). */
++	ret = gpon_set_gem_port_hw(priv, gem_port_id, true,
++				   gem_port_id && gem_port_id < GPON_MAX_GEM_ID &&
++				   test_bit(gem_port_id, priv->encrypted_gems));
+ 	if (ret) {
+ 		dev_err(priv->dev,
+ 			"failed to configure GPON OMCC GEM port %u: %d\n",
+@@ -1877,8 +1880,8 @@
+ 			"failed to update GEM port %u encryption: %d\n",
+ 			port_id, ret);
+ 	else
+-		dev_info(priv->dev,
+-			 "GPON GEM encryption update: port=%u mode=%u\n",
++		dev_dbg(priv->dev,
++			"GPON GEM encryption update: port=%u mode=%u\n",
+ 			 port_id, encrypt_mode);
+ }
+ 
+@@ -2960,6 +2963,45 @@
+ 		ploam_notify_los(priv->ploam);
+ 	}
+ 
++	/*
++	 * Registration watchdog (AlphaWRT 0021): if optical signal is present
++	 * but GPON fails to reach O5 within regwd_limit_ms (120 s -> 960 s),
++	 * trigger a full MAC+PHY restart. Never fires in fail-closed O7 or
++	 * OLT emergency stop.
++	 */
++	if (priv->mode == AIROHA_XPON_MODE_GPON && priv->ploam &&
++	    READ_ONCE(priv->mac_enabled)) {
++		enum gpon_state st = ploam_get_state(priv->ploam);
++
++		if (!priv->regwd_limit_ms)
++			priv->regwd_limit_ms = GPON_REGWD_MIN_MS;
++
++		if (st == GPON_O5_OPERATION) {
++			priv->regwd_stuck_ms = 0;
++			priv->regwd_limit_ms = GPON_REGWD_MIN_MS;
++		} else if (!link || st == GPON_O7_EMERGENCY_STOP ||
++			   READ_ONCE(priv->gpon_fail_closed)) {
++			priv->regwd_stuck_ms = 0;
++		} else {
++			priv->regwd_stuck_ms += XPON_LINK_POLL_MS;
++			if (priv->regwd_stuck_ms >= priv->regwd_limit_ms) {
++				dev_warn(priv->dev,
++					 "GPON optical signal present but stuck in %s for %u s; restarting PON (restart #%u)\n",
++					 gpon_state_name(st),
++					 priv->regwd_stuck_ms / 1000,
++					 priv->regwd_restarts + 1);
++				priv->regwd_stuck_ms = 0;
++				priv->regwd_limit_ms = min(priv->regwd_limit_ms * 2,
++							   (unsigned int)GPON_REGWD_MAX_MS);
++				priv->regwd_restarts++;
++				if (READ_ONCE(priv->started) &&
++				    READ_ONCE(priv->optical_active))
++					mod_delayed_work(priv->fsm_wq,
++							 &priv->restart_work, 0);
++			}
++		}
++	}
++
+ rearm:
+ 	if (READ_ONCE(priv->phy_powered))
+ 		mod_delayed_work(priv->fsm_wq, &priv->phy_link_work,

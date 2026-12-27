@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:16:27 +0700
+Subject: [PATCH] net: airoha: gpon: EN7523: stop the MPI around a MAC reset
+
+The MAC talks to the packet engine through the MBI and the MPI. The driver
+stopped the MPI only on EN7528, but the vendor firmware of two EN7523
+boards does the same: it waits up to 200 us for the MPI to run dry before
+the reset, stops it again after the reset, and releases it when the MAC is
+set up. Do that too, so that no frame is cut in half.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index fd3d438..bb5b6f8 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -469,8 +469,8 @@ static int airoha_xpon_reset_mac(struct xpon_priv *priv)
+ 		return 0;
+ 
+ 	/*
+-	 * EN7528 gponDevResetCtrl(XPON_ENABLE) stops both the legacy MBI and
+-	 * the newer MPI before asserting the MAC reset.  The reset itself can
++	 * EN7528 and EN7523 gponDevResetCtrl(XPON_ENABLE) stops both the legacy
++	 * MBI and the newer MPI before asserting the MAC reset.  The reset itself can
+ 	 * clear the stop request, so the vendor sequence applies it again after
+ 	 * reset and only releases both interfaces from gpon_prepare_hardware().
+ 	 */
+@@ -5180,6 +5180,7 @@ static const struct airoha_xpon_match_data en7523_xpon_data = {
+ 	.en7523_gpon_defaults = true,
+ 	.gpon_reset_on_start = true,
+ 	.gpon_rearm_tx_on_overhead = true,
++	.gpon_has_mpi = true,
+ };
+ 
+ static const struct airoha_xpon_match_data en751221_xpon_data = {
