@@ -52,6 +52,15 @@ upgrade loses nothing: `sysupgrade` overwrites mtd3, while mtd7 -- holding `/etc
 dropbear host keys -- is untouched. The overlay is deliberately not on `rootfs_data` (mtd6), which
 lives *inside* slot B and is discarded on every upgrade.
 
+**If the overlay cannot be mounted**, the system comes up on a tmpfs overlay with the defaults of the
+image, so the LAN and SSH stay reachable. Nothing on the flash is erased or formatted. The log says
+`persistent overlay unavailable; using volatile recovery overlay (no erase)` and
+`/tmp/.fstools-overlay-recovery` exists; what you change in that state is gone after a reboot. Before
+the patches in `openwrt/overlay/package/system/fstools/patches/` the root stayed read-only in that
+case: no network, no logd, only the serial console. That was easy to hit on a new install, where the
+UBI volume does not exist yet and JFFS2 on mtd6 is tried first: cut the power during the first boot
+and the half-written page fails its ECC check at the next one. MODEL-TESTED, not seen on this board.
+
 ## 2. `platform.sh`: what `sysupgrade` needs
 
 `sysupgrade` sources `/lib/upgrade/platform.sh` and calls `platform_do_upgrade()`. The stock `airoha`

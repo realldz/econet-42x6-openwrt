@@ -58,7 +58,7 @@ under a proprietary EcoNet header, so it is a reference and not a source), and t
 [`net/pon` RFC](https://lore.kernel.org/netdev/20261008143249.3439762-1-john@phrozen.org/) posted
 2026-10-08. [pon-port.md](pon-port.md) section 12 is the survey and the list of reusable pieces.
 
-## 1. The xPON and optical port (M3 done, M4 in progress)
+## 1. The xPON and optical port (M3 done, M4 waits for hardware)
 
 **Why first.** This is the only item that makes the board what it is; everything
 else on this page refines a router that already works.
@@ -66,26 +66,18 @@ else on this page refines a router that already works.
 **Where the work stands** `[hardware]`. M3 is done: `en7571` probes on `i2c0`
 at `0x70`, hwmon exposes temperature/voltage matching stock, BOB loads. M4
 moved to **route A**: the xPON stack is a normal kernel patch series
-(`940-01`..`940-06` Ethernet/PCS port in the default series; the `930-53`..`930-60`
-hooks and `950-01`..`950-08` need `--with-pon` **and** the community `net/xpon`
-sources, which this repository does not carry), selected by
+(`940-01`..`940-06` Ethernet/PCS port in the default series; the rest with
+`--with-pon`), selected by
 `openwrt/pon/buildroot-patches/0007-*` (applied only with `--with-pon`) and
-described by the board device tree. In a tree that also carries those sources it
-builds clean (7 modules, zero modpost errors), the modules self-load, the driver
-probes, OMCI userspace answers
-(`compatible: true` after the v13/v14 handshake fix), the serial comes from
-the `gpon_serial` nvmem cell, and with fibre the FSM runs O1->O2 (`img61`
-boots with fibre connected after the LOS-from-READY fix). Full evidence:
-[pon-port.md](pon-port.md) sections 15-21.
+described by the board device tree. The last run on hardware (`img61`) went from O1
+to O2 with fibre and received nothing. Since then the sources, the series of the
+GW040-NS and the `970-*` patches came in, and the stack passes its whole life in
+simulation. Evidence: [pon-port.md](pon-port.md) sections 15-22.
 
 **Steps**
 
-1. One read-only probe: poll `GPON_DBG_RX_GTC_CNT` at `0x1fb64308`. Counting
-   means the MAC sees GTC frames and the fault is IRQ routing/masking; zero
-   means the GPON RX block is not armed. Fits in one guarded patch.
-2. Downstream lock and the O2->O5 path -- needs a live OLT; no public source
-   has reached O5 on EN7523.
-3. OMCI MIB round-trip and OLT acceptance using the factory identity.
+Steps S1 to S10 of [gpon-bringup.md](gpon-bringup.md), in that order: receiver with
+the laser off, laser without a network, a test OLT, then the operator.
 
 **Acceptance test.** Unchanged: the kernel reports O5 with OMCI up, the OLT
 accepts the ONU using the identity from the factory partition, and OMCI MIB

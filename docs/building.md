@@ -113,20 +113,13 @@ This does four things:
    (`package/kernel/mt76/patches/`) and the diagnostic kernel modules;
 3. optionally copies `openwrt/dbg/` with `--with-mt76-debug` -- one diagnostic
    mt76 patch that prints ring base addresses and must never ship;
-4. with `--with-pon`, adds the sixteen xPON patches from
-   `openwrt/pon/patches-6.18/` to the kernel series **and** applies
-   `openwrt/pon/buildroot-patches/0006` and `0007`. Nine of the sixteen patch
-   `net/xpon/**`, `airoha_xpon.[ch]`, `phy-airoha-xpon.c` and `airoha_gpon_omci.c`,
-   which come from the community `airoha_en7523_all` branch and are **not** in this
-   repository, so the flag is only useful in a tree that has them; without them the
-   kernel stage stops at the first of the nine (`can't find file to patch`). The
-   other seven are the `930-53`..`930-59` hooks: they edit upstream `Kconfig` and
-   `Makefile` files, but `930-53` and `930-55` add `source
-   "drivers/net/optical/Kconfig"` and `source "net/xpon/Kconfig"`, directories that
-   exist only in that branch, so kconfig stops there twenty seconds into the
-   kernel's configure step. 0006 and 0007 are what switch the kernel symbols on and
-   declare the kmod packages, and between them the sixteen kernel patches and those
-   two buildroot patches are the reason the default series sets no `CONFIG_XPON`,
+4. with `--with-pon`, copies the xPON, OMCI and optical driver sources from
+   `openwrt/pon/files/`, adds the patches from `openwrt/pon/patches-6.18/` to the
+   kernel series, applies `openwrt/pon/buildroot-patches/0006` and `0007`, which
+   switch the kernel symbols on and declare the kmod packages, and copies the service
+   from `openwrt/pon/base-files/`. The hooks `930-53` and `930-55` make kconfig read
+   `drivers/net/optical/Kconfig` and `net/xpon/Kconfig`, which come from those
+   sources; so the default series has none of it and sets no `CONFIG_XPON`,
    `CONFIG_XPON_OMCI`, `CONFIG_XPON_OAM`, `CONFIG_PHY_AIROHA_XPON`,
    `CONFIG_AIROHA_XPON_V1` or `CONFIG_OPTICAL_FRONTEND` at all: an M2 image carries
    no optical and no xPON code, and `build-firmware.sh` refuses to start if any of
@@ -282,14 +275,14 @@ Useful flags:
 | `--initramfs` | also emit `*-initramfs-kernel.bin` (the RAM-boot image); this is the default |
 | `--no-initramfs` | skip it -- use this when you only want the persistent image, see the warning below |
 | `--variant m2` | seed `scripts/packages-m2.append`: Ethernet, Wi-Fi, LuCI and apk, with no optical/xPON/OMCI -- and, since the `930-53`..`930-59` hooks and `0006`/`0007` left the default series, no `CONFIG_XPON*` or `CONFIG_OPTICAL_FRONTEND` symbol either, so the kernel is not asked for sources that are not here. This is the shape of a release image. |
-| `--variant full` | seed `scripts/packages.append`: the same plus the optical frontend and the xPON/OMCI stack, which need the per-unit BOB blob -- and, because those kmod packages are declared by `0006`/`0007`, `--with-pon` as well; without it the seed dies at the post-defconfig gate. This is the default. |
+| `--variant full` | seed `scripts/packages.append`: the same plus the optical frontend and the xPON/OMCI stack, which use the serial number and laser calibration in the unit's own flash -- and, because those kmod packages are declared by `0006`/`0007`, `--with-pon` as well; without it the seed dies at the post-defconfig gate. This is the default. |
 | `--packages FILE` | seed `FILE` instead of either list |
 | `--debug-kmods` | install `kmod-pciedbg` and `kmod-ringwatch` into the image |
 | `--kmods SPEC` | how many kernel modules to build and publish: `image` (the script's default) is only what the image carries, `release` reads `scripts/kmods-release.txt` (what a release ships), `all` sets `CONFIG_ALL_KMODS=y` and selects every module this kernel config can build, and a comma-separated list selects those packages. `all` does **not** fit this board -- the FIT reaches 3,986,924 B against a 3,801,088 B mtd4 'kernel' partition (run `39231907469`), and a module's version carries the md5 of the whole kernel config, so a wider selection would also make the archive uninstallable (trap 16 in [ci.md](ci.md)); `release` is the list that fits. Either way the modules are selected as `=m`, so they are packaged and published but **not** installed into the image. A plain M2 build selects 46 modules and no `kmod-wireguard`; a fresh `--kmods all` configuration selects 1110 (MEASURED, run `39219228917`), and the M2 release configuration selects 1149 (run `39219693393`). On a tree that an earlier build already configured the flag has **no effect**, because `defconfig` keeps the values the `.config` it reads carries -- the script counts the selection after `defconfig` and stops with `rm -f <tree>/.config` rather than building a narrow archive. See [packages.md](packages.md). |
 | `--kmods-exclude SPEC` | with `--kmods all`: keep these comma-separated packages off, written into `.config` as `# CONFIG_PACKAGE_<name> is not set`. `CONFIG_ALL_KMODS` reaches kernel modules declared in the *feeds*, and a feed package directory builds more than its module -- `package/feeds/telephony/rtpengine` killed run `39219693393` fifty minutes in (trap 13 in [ci.md](ci.md)). The default list holds the one measured case, `kmod-ipt-rtpengine`; `--kmods-exclude ''` selects everything and is only for reproducing that failure. The script refuses a selection that kept an excluded package on. |
 | `--no-packages` | seed no package list at all into `.config` |
 | `--no-feeds` | do not run `./scripts/feeds update -a` / `install -a` first |
-| `--with-pon` | also add the sixteen kernel patches from `openwrt/pon/patches-6.18/` (the `930-53`..`930-60` hooks and `950-01`..`950-08`) and `0006`/`0007` from `openwrt/pon/buildroot-patches/`, all of which need the community xPON sources as well (not in this repository); without it no `CONFIG_XPON*` or `CONFIG_OPTICAL_FRONTEND` symbol is set at all |
+| `--with-pon` | also add the xPON, OMCI and optical drivers: sources, kernel patches, packages and service from `openwrt/pon/`; without it no `CONFIG_XPON*` or `CONFIG_OPTICAL_FRONTEND` symbol is set at all |
 | `--mt76-debug` | also apply the diagnostic mt76 ring patch (never ship it) |
 | `--imagebuilder` | also produce the Image Builder tarball |
 | `--no-apply` | skip step 2, if the overlay is already in the tree |
@@ -463,7 +456,7 @@ cd -
 ./scripts/make-patches.py generate /tmp/pristine
 ```
 
-Then update `OPENWRT_COMMIT`, `OPENWRT_COMMIT_DATE` and `OPENWRT_DESCRIBE` in
+Then update `OPENWRT_COMMIT`, `OPENWRT_COMMIT_DATE`, `OPENWRT_REVISION` and `OPENWRT_DESCRIBE` in
 `scripts/pin.env`, and re-run `apply-overlay.sh` against a clean tree to confirm
 the series still applies.
 
@@ -542,6 +535,7 @@ verbatim from the community branch.
 | The build succeeds but the UART is silent | Almost always the `TEXT_OFFSET` / `loadaddr` mismatch. Verify the image, then read [booting.md](booting.md). |
 | `make defconfig` drops `CONFIG_IB` | It depends on `!EXTERNAL_TOOLCHAIN`. Use the internal toolchain. |
 | The tools stage fails while configuring `tar` | Building as root in a container: export `FORCE_UNSAFE_CONFIGURE=1`. |
+
 ## Release builds are not bit-reproducible against a local container build
 
 Measured on v0.1.2-m2 (2026-10-20): the sysupgrade image the CI release produced from the same
@@ -554,3 +548,24 @@ GitHub runner and the local container). Consequence for verification: a sha256 r
 local build identifies the local build only; to fingerprint a published release, use the
 release's own `SHA256SUMS` asset. A board flashed with a local image does not need to match a
 later release artifact byte-for-byte.
+
+### What makes two builds of one commit differ
+
+Two builds of the same commit, the second with a tool chain built from nothing in another
+directory, were taken apart file by file. All kernel modules and the kernel's code and data were
+the same. What differed:
+
+| Difference | Where it shows | Cause |
+|---|---|---|
+| `r0+36779` instead of `r36779` | kernel, `/etc/openwrt_*`, banner | `getver.sh` in a clone without an upstream branch; `apply-overlay.sh` now writes the `version` file |
+| build ID of kernel and vDSO, 20 bytes each | kernel | hash over debug information that names the build directory |
+| length of a blanked run path | `iperf3`, `libiperf` | build directory |
+| mode 644 or 755 of 11 shared libraries | root file system | CMake looks for `/etc/debian_version` on the build machine |
+| `/etc/apk/keys/public-key.pem` | root file system | every build tree makes its own package key |
+| branch name shown by LuCI | `version.uc` | how the feed was checked out |
+
+The package records in `/lib/apk/db` follow from these. The kernel is compressed as a whole, so
+40 bytes are enough to change most of the image file: compare the unpacked parts, not the file.
+To get the same file: same directory, same kind of build machine, same `private-key.pem`. A third
+build under these conditions, with tools, tool chain and packages made separately, gave the same
+`sysupgrade` and `initramfs` files bit for bit.

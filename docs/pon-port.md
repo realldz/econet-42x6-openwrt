@@ -694,8 +694,10 @@ build applies by itself, plus the xPON-only patches in
 `openwrt/pon/buildroot-patches/0007-*`, which `--with-pon` applies.
 
 No `CONFIG_XPON*` or `CONFIG_OPTICAL_FRONTEND` symbol is part of the default
-series. Sixteen patches live in `openwrt/pon/patches-6.18/` and need
-`scripts/apply-overlay.sh --with-pon`, together with the community sources:
+series. The patches in `openwrt/pon/patches-6.18/` (sixteen when this was written; section 22
+has the current series) need
+`scripts/apply-overlay.sh --with-pon`, together with the community sources
+(which `openwrt/pon/files/` carries by now):
 
 * `930-60` and `950-01`..`950-08` modify `net/xpon/**`, `airoha_xpon.[ch]`,
   `phy-airoha-xpon.c` and `airoha_gpon_omci.c`, which this repository does not
@@ -814,6 +816,9 @@ MACs are provisioned on the device and never committed here.
 
 ## 18. Safe bring-up: guards that keep every boot alive
 
+*Since `970-30` the switch below is gone: `/etc/init.d/gpon` and its `listen` mode
+take its place, see [gpon-bringup.md](gpon-bringup.md).*
+
 PON bring-up on this SoC can stall the bus with no timeout -- no console, no
 LAN, only a power cycle recovers. Three guards keep experiments survivable,
 all `[hardware]`:
@@ -872,6 +877,8 @@ Either answer fits in one guarded patch following the `950-03`/`950-07`/
 
 ## 21. What remains (the honest list)
 
+*As of 2026-10-12. Section 22 is newer.*
+
 1. The `GPON_DBG_RX_GTC_CNT` read (section 19) -- one guarded patch, decides
    IRQ routing vs RX arming.
 2. Downstream lock and the O2->O5 path -- needs a live OLT; no public source
@@ -879,3 +886,50 @@ Either answer fits in one guarded patch following the `950-03`/`950-07`/
 3. OMCI MIB round-trip and OLT acceptance -- the M4 acceptance test, unchanged.
 4. Laser safety stays: bring-up dark (fibre unplugged) until the link is
    understood; GPIO16 polarity still unconfirmed.
+
+## 22. After the vendor firmware was read (2026-12)
+
+The vendor `xpon.ko` and `phy.ko` of this board were run function by function in an
+emulator, on made-up register contents, and every register write was recorded. No
+vendor code is used here; what follows are register facts.
+
+**Why the board stayed in O2.** Four differences between the state in section 19 and
+the vendor bring-up, most likely first. None is confirmed on hardware:
+
+1. `SSR3` (`0x1fb00094`) bits 14:13 were left at 2 (SGMII) by the PCS driver, so the
+   lanes did not belong to the PON block. The device tree no longer attaches the PCS
+   and the MAC driver selects GPON.
+2. The reset of the PHY was pulsed after its configuration.
+3. The PMA setup is per board. The vendor firmware of the vGP-42X6V1 programs the
+   oscillators; that of the GW040-NS does not, and the GW040-NS does not lock when
+   it is done anyway.
+4. `0x1fb0092c` bit 2 and `0x1fb00860` bit 10 stayed set; the PON pads are routed in
+   the NP-SCU (`0x1fa20218`), not in the SCU.
+
+**PHY registers after the vendor bring-up in GPON mode** (offsets in `0x1faf0000`),
+for step S3 of [gpon-bringup.md](gpon-bringup.md):
+
+| Register | 25 MHz crystal | 40 MHz crystal |
+|---|---|---|
+| `0x4130`, `0x4148` | `0x63886595` | `0x3e353f7c` |
+| `0x412c` | bit 0 = 1, bits 11:8 = 2 | same |
+| `0x4100` | bits 28, 29, 30 = 1 | same |
+| `0x4200` | bit 0 = 1, bit 24 = 0 | same |
+| `0x4128` | unchanged | `0x304` |
+| `0x3010`, `0x4618` | unchanged | `0x001000f0`, `0x20` |
+| `0x01f8`, `0x0138` | `0x02`, `0x14f` | same |
+| `0x0130` | bits 20:18 = 6 when the receiver is locked | same |
+
+The crystal is bit 19 of `0x1fa20254`: 1 for 25 MHz, 0 for 40 MHz. At 40 MHz the
+driver also searches the VCO band, as the vendor does.
+
+**Interrupts.** PHY: GIC SPI 43, status `0x05f8`, enable `0x05f0`, clear `0x05f4`;
+bit 0 LOS, 1 LOF, 5 ready, 6 illegal signal. MAC: SPI 42. Dying gasp: SPI 34, and it
+has to be acknowledged in bit 16 of `0x1fb00084`, otherwise it fires for ever.
+
+**Loss of the light.** The vendor stays in O2 to O4 on LOF alone; G.984.3 returns to
+O1 on both LOS and LOF, and so does this driver.
+
+**`0x021c`.** The other EN7523 board reads this register at every status dump and
+runs, so it does not hang the bus there. This driver leaves it alone all the same:
+nothing needs it.

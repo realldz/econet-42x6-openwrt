@@ -176,7 +176,15 @@ calibration: the real per-unit data (GPON identity, laser BOB) sits in the vendo
 factory block in the trailing raw region and is **not** read yet. See
 [wifi.md](wifi.md) and [hardware.md](hardware.md).
 
-## M3 / M4 -- M3 done, M4 in progress (xPON probes, O1->O2, downstream open)
+## M3 / M4 -- M3 done, M4 waits for hardware (GPON tested in simulation only)
+
+*2026-12:* the sources are in the repository now, the series is the one that
+registers on another EN7523 board (VNPT GW040-NS) plus what this board needs, and the
+whole life of a link has been tested in simulation and against the vendor firmware.
+On a real vGP-42X6V1 **none of it has run yet**: `[not verified]`. The procedure, the
+evidence and the open points are in [gpon-bringup.md](gpon-bringup.md). What follows
+is the last state measured on hardware.
+
 
 M3 closed on hardware (`img25`, 2026-10-08 -- [pon-port.md](pon-port.md)
 section 14): `en7571` probes at `0x70`, `EN7571 initialised: GPON, rev 2, KT1,
@@ -221,9 +229,9 @@ each cost a boot to learn. Full story: [pon-port.md](pon-port.md) sections
 
 ## Still broken or open
 
-* **PON downstream (M4).** Optical is done; xPON probes, O1->O2 reached with
-  fibre, but downstream never resolves (MAC IRQs quiet, OMCI counters zero;
-  next: one read-only `GPON_DBG_RX_GTC_CNT` probe). `[partially verified]`
+* **GPON on real hardware (M4).** The last run on the board stayed in O2. The causes
+  found since are fixed in the series but not confirmed: steps S1 to S10 of
+  [gpon-bringup.md](gpon-bringup.md). `[not verified]`
 * **Real per-unit RF calibration.** Wi-Fi runs on the default blob, so the
   calibration is generic rather than the unit's own. The MAC is stable, but it is
   not read from the factory block. `[not verified]`
