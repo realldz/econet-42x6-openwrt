@@ -1,0 +1,31 @@
+# tools/twin/check_image.py. MODEL-TESTED, not silicon.
+# Image: openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin
+# SHA256: b672de131e37eea37339db732462b6c2de22ce3fce252f481d9cd40902e52a88
+# The sysupgrade image of the same build was used for the scenarios that install one; it is not published.
+
+ok   tv         16 checks,  86 s; policed=0 filtered=0 multicast=200 joins=8 reports=0
+ok   service    37 checks, 112 s; in service after 0.4 s; 11 activations
+ok   limit      19 checks, 123 s; up 7 of 100; down 19 of 100
+ok   host       12 checks,  75 s
+ok   settled     4 checks, 190 s
+ok   stop       13 checks, 182 s
+ok   firstboot  18 checks, 250 s; normal; recovery; recovery
+ok   hang        7 checks, 286 s; driver loaded: yyyny
+ok   listen     20 checks,  87 s; 54 driver lines in the kernel log
+ok   keep       23 checks, 272 s; boot 0: stop stored True; boot 1: stop stored True
+ok   nocal       4 checks,  65 s; state 
+ok   xtal40      4 checks,  66 s
+ok   noserial    4 checks,  75 s; state 7
+ok   deadadc     4 checks,  77 s; state 5
+ok   wipe       23 checks, 286 s; boot 0: stop stored True; boot 1: stop stored True
+FAIL ram        20 checks, 194 s; installed: 1 blocks written, all in data; stock: 0 blocks written
+       - a write to slot B goes unnoticed: this comparison proves nothing
+ok   rollback   15 checks, 233 s
+ok   update     23 checks, 240 s; boot 0: stop stored True; boot 1: stop stored True
+17/18 scenarios ok (MODEL-TESTED)
+
+# "ram" failed on its own negative control: the control write aimed past the end of slot B, so dd
+# refused it and nothing was written. With the address corrected, on the same image:
+
+ok   ram        21 checks, 150 s; installed: 1 blocks written, all in data; stock: 0 blocks written
+1/1 scenarios ok (MODEL-TESTED)

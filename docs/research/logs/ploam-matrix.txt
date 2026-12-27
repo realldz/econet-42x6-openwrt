@@ -1,0 +1,8 @@
+# PLOAM: every state, message and address against the handlers of the vendor firmware
+
+2478 cases, 48 explained differences, 0 others (0 kinds)
+  18x the open driver leaves the state from a work item (DEACTIVATE), the vendor inside the handler
+  3x kept: the first key has index 0, the vendor starts with 1 (check S04)
+  22x the vendor handler answers while its ONU-ID is 0xFF; nothing is received in O1, so the open driver drops it
+  3x kept: Request_Password is answered in O4 as well
+  2x kept: a delay for the protection path is not taken for the working path (check A11)

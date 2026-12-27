@@ -1,0 +1,41 @@
+# Repository checks of lint.yml, the service and the image check ("rc 0": passed)
+
+rc 0  bash -c for f in $(git ls-files "*.sh"); do bash -n $f || exit 1; done : 
+rc 0  bash -c python3 -m py_compile $(git ls-files "*.py") : 
+rc 0  python3 tools/check_workflows.py . : 5 workflow file(s), 41 run block(s) and 70 expression(s) checked, 0 problem(s)
+rc 0  python3 tools/check_dts_mac.py : ok: every MAC is read from flash at 0x7C000 (mac-base cell at 0x19F), one cell per consumer, and no per-unit value is in the tree
+rc 0  bash tools/test_publish_packages.sh : ok: 42 check(s) passed
+rc 0  bash tools/test_check_kernel_sources.sh : ok: check_kernel_sources names dangling Kconfig sources and ignores the rest
+rc 0  bash tools/test_check_kmods.sh : ok: check_kmods reads .config and the kernel configs, and fails on what is absent
+rc 0  bash tools/test_check_dts_mac.sh : check_dts_mac: every case behaved as documented
+rc 0  bash tools/test_platform_check_image.sh : [PASS] platform_check_image + REQUIRE_IMAGE_METADATA=1 + 4/4 negative controls OK
+rc 0  bash tools/test_build_firmware.sh : ok: set_cfg / set_cfg_off, the option parser and the failure report behave as the gate expects
+rc 0  python3 tools/test_gpon_service.py : ok   a bad argument is refused
+rc 0  python3 tools/check_patches.py (all patches) : ok   146 patch file(s), every hunk header matches its body
+
+# tools/test_omci_iphost.py
+ok   the host is there with the MAC address
+ok   no stack, no interface
+ok   no address, no interface
+ok   static address in the VLAN of the bridge
+ok   ping, no traceroute
+ok   nothing done twice
+ok   after a reload of the firewall
+ok   without a firewall
+ok   after a restart of netifd
+ok   DHCP
+ok   no address yet
+ok   addresses for the OLT
+ok   domain
+ok   host name
+ok   what the OLT set stays
+ok   traceroute, no ping
+ok   told once
+ok   lease lost
+ok   a new MIB
+ok   without a VLAN
+ok   no messages
+ok   nothing left
+ok   VLAN of the user
+ok   no messages
+0 failed

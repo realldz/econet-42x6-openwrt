@@ -1,0 +1,13 @@
+# PHY and SCU state after the bring-up: bits forced by the vendor function and by this driver
+
+same  25 MHz, this driver against the vendor firmware of the vGP-42X6V1
+same  40 MHz, this driver against the vendor firmware of the vGP-42X6V1
+same  a board without airoha,pma-ncpo, against the driver used on the GW040-NS
+
+Not part of this comparison:
+  PHY 0x05f0 0x05f4 0x4804 0x4808  interrupt masks, which the driver sets at the end
+  PHY 0x0104                       FW_READY, which the driver sets at the end
+  SCU 0x094                        SerDes mode; the vendor sets it in another module
+  SCU 0x830                        reset bit; the driver uses the reset controller
+  40 MHz only: 0x3010 0x4100 0x4120 0x4128 0x412c 0x4130 0x4148 0x4304 0x4614 0x4618 0x461c 0x4620
+                                   changed by the band search that follows; compared in phy-order.txt

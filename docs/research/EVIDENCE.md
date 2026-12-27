@@ -1,0 +1,106 @@
+# Evidence
+
+What is known about GPON on the vGP-42X6V1, how it is known, and what is not known.
+
+| Label | Meaning |
+|---|---|
+| **VERIFIED-SILICON** | seen on a real vGP-42X6V1 |
+| **SOURCE-VERIFIED** | read in, or executed from, source code or the vendor firmware; the comparison is exact, the conclusion for the hardware is not |
+| **MODEL-TESTED** | the software did the right thing against simulated hardware |
+| **HYPOTHESIS** | fits what was seen, not confirmed |
+| **UNKNOWN** | nobody has looked, or nobody could |
+
+**The GW040-NS is another board.** What it does on hardware is never listed here as a result for the
+vGP-42X6V1.
+
+## GPON
+
+| Claim | Label | Basis |
+|---|---|---|
+| Ethernet, Wi-Fi, persistence, probe of the EN7571 | VERIFIED-SILICON | [status.md](../status.md), with images of `main`, not with this one |
+| An older xPON stack goes from O1 to O2 with fibre and receives nothing | VERIFIED-SILICON | [pon-port.md](../pon-port.md) sections 15 to 21 |
+| Access to `0x1faf0408` and `0x1faf040c` hangs the SoC | VERIFIED-SILICON | same; the driver does not touch them |
+| This image boots on the board | UNKNOWN | never run on hardware |
+| The board stayed in O2 because of `SSR3`, the late PHY reset, the PMA setup or the pads | HYPOTHESIS | the four differences from the vendor bring-up |
+| PHY bring-up, VCO band search and lock handler write what the vendor firmware writes, in the same order, for 25 and 40 MHz | SOURCE-VERIFIED | vendor function in an emulator against this driver: [phy-order](logs/phy-order.txt) |
+| PLOAM state machine agrees with the vendor handlers: 2478 cases, 48 differences, all explained | SOURCE-VERIFIED | [ploam-matrix](logs/ploam-matrix.txt) |
+| Clock and reset: crystal strap, `SSR3` in GPON mode, no PHY reset after the setup | SOURCE-VERIFIED, MODEL-TESTED | same, and the model withholds the signal if one is wrong |
+| The receiver locks on this board | UNKNOWN | step S4 |
+| O1 to O5, ranging, password, keys, OMCI channel | MODEL-TESTED | ponsim, QEMU `service` |
+| O6 Popup, loss of signal, 100 and more fibre pulls, reconnect | MODEL-TESTED | ponsim `test_popup`, `test_fibre_pulls`, `test_flapping`, `test_chaos`; QEMU `service` |
+| O7 and its persistence over restart, power cut and sysupgrade | MODEL-TESTED | ponsim `test_emergency_stop`; QEMU `stop`, `keep` |
+| OMCI, GEM, T-CONT, VLAN, PPPoE with traffic | MODEL-TESTED | KUnit `omci`, QEMU `service` |
+| Multicast, rate limits, filters, IP host | MODEL-TESTED | QEMU `tv`, `limit`, `host` |
+| An operator's OLT accepts this ONU | UNKNOWN | step S10 |
+| Burst timing, guard time, preamble on the line | UNKNOWN | no model covers it |
+| Throughput, CPU load, HW NAT on this board | UNKNOWN | not measured; HW NAT is off |
+
+## Laser safety
+
+| Claim | Label | Basis |
+|---|---|---|
+| Nothing is sent by default, by the service or by the bare module | MODEL-TESTED | ponsim `test_listen_only`; QEMU `listen`, `ram` |
+| Nothing is sent without a serial number or a calibration | MODEL-TESTED | ponsim `test_uncalibrated`; QEMU `nocal`, `noserial` |
+| `TX_DISABLE` is asserted outside an activation, after removal and after faults | MODEL-TESTED | checked at the end of every ponsim test |
+| EN7571 latches, I2C faults, dead ADC, rogue burst | MODEL-TESTED | ponsim `en7571.*`, QEMU `deadadc` |
+| `TX_DISABLE` is GPIO 16, active high | SOURCE-VERIFIED | vendor firmware; confirmed by S6 only |
+| Light level, extinction, eye safety | UNKNOWN | needs a power meter |
+
+## Flash
+
+| Claim | Label | Basis |
+|---|---|---|
+| A session from RAM writes nothing on a unit without UBI in `data` | MODEL-TESTED | QEMU `ram`; every page write is logged by the model |
+| On a unit with OpenWrt's UBI in `data`, only UBI writes, only there | MODEL-TESTED | same; one block in the first run: it was already erased and got its erase counter |
+| `bob`, boot loader and slot A stay as they are over sysupgrade and way back | MODEL-TESTED | QEMU `keep`, `wipe`, `update`, `rollback` |
+| Random data and images for other boards are refused | MODEL-TESTED | same, `tools/test_platform_check_image.sh` |
+| A power cut during the first boot leaves a system with LAN | MODEL-TESTED | QEMU `firstboot` |
+| 64 of 1024 blocks could read back with a wrong bad-block state on 32-bit | SOURCE-VERIFIED | `963`; found with UBSAN |
+| The place of the MAC address in the U-Boot environment differs between units (0x19F, 0x372, 0xD4) | SOURCE-VERIFIED | read from a flash copy of a second unit; the DTS knows 0x19F only |
+| Behaviour with worn blocks and the vendor's block table on the real chip | UNKNOWN | |
+| Which slot the boot loader takes after a failed boot | UNKNOWN | QEMU loads the kernel itself |
+
+For the last two reasons there is no sysupgrade image in this preview.
+
+## Negative controls
+
+A test that cannot fail proves nothing. These had to fail, and did:
+
+| Fault | Noticed by |
+|---|---|
+| the driver sends without an opt-in | `xpon.test_listen_only` |
+| `gpon_listen_only` is ignored | `xpon.test_listen_only` |
+| a missing laser calibration is ignored, at both places that check it | `xpon.test_uncalibrated` |
+| Disable_Serial_Number is ignored | `xpon.test_emergency_stop` |
+| the stored emergency stop is ignored | `xpon.test_emergency_stop` |
+| a Ranging_Time for another ONU is taken | `xpon.test_other_onu` |
+| no PMA setup for this board (`en7523_pma_ncpo=0`) | QEMU `listen`: nothing is received |
+| one page written to slot B | QEMU `ram`: list of written blocks. In the first run the write missed the slot and the control failed; see the log |
+| three laser tests that did not opt in to sending | `en7571.test_link*` failed when listening became the default; they opt in now |
+
+Two of these were missed at first. Removing one of the two calibration checks changes nothing, because
+the other one still refuses; the fault now removes both. For Ranging_Time there was no test;
+`xpon.test_other_onu` was written for it.
+
+## Limits of the models
+
+* `tools/ponsim` and the QEMU model were written by people who also know the driver. A wrong idea
+  about the hardware can be in both.
+* The OLT in both is a small program, not a product.
+* The vendor comparison covers register writes and messages. It does not cover time, analogue
+  behaviour or registers that no function writes.
+* The QEMU patches are not public, see [README.md](README.md#tests).
+
+## Logs
+
+| Log | What |
+|---|---|
+| [ponsim.txt](logs/ponsim.txt) | every ponsim test, one line each |
+| [fault-injection.txt](logs/fault-injection.txt) | the faults put into the driver on purpose |
+| [qemu.txt](logs/qemu.txt) | the QEMU scenarios on the image of this preview |
+| [phy-order.txt](logs/phy-order.txt), [phy-init.txt](logs/phy-init.txt) | PHY against the vendor's |
+| [ploam-matrix.txt](logs/ploam-matrix.txt), [spec-tests.txt](logs/spec-tests.txt) | PLOAM against the vendor's and G.984.3 |
+| [checks.txt](logs/checks.txt) | repository checks, service, `sysupgrade` image check, IP host |
+
+The vendor files that the comparison needs are not published, so those two rows cannot be repeated
+without your own firmware dump.
