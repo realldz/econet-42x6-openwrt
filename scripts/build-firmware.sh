@@ -400,6 +400,10 @@ fi
 set_cfg "CONFIG_KERNEL_DEVTMPFS" "y"
 set_cfg "CONFIG_KERNEL_DEVTMPFS_MOUNT" "y"
 
+# Multipath TCP is of no use on a router with one uplink: it only concerns
+# connections that end on the board. It is the largest optional part of the kernel.
+set_cfg_off "CONFIG_KERNEL_MPTCP"
+
 # ---------------------------------------------------------------------------
 # Do *not* seed CONFIG_BUILD_LOG here.  It looks like the answer -- OpenWrt writes
 # each sub-build's output to logs/ when it is set, which is what the log upload and
