@@ -45,6 +45,7 @@ needs `strict-pma=on`, which a test without a driver cannot satisfy; `check_imag
 | `xtal40` | a board with the 40 MHz crystal |
 | `keep`, `wipe`, `update`, `rollback` | sysupgrade with and without settings, from and to the older image; the other partitions stay as they were |
 | `ram` | the initramfs image (`--ram`): `listen`, then `on` up to O5. On a flash with a foreign file system in `data` nothing is written; on one with this firmware only UBI may write, and only in `data`. A write to slot B must be noticed (negative control) |
+| `backup` | from the initramfs image: the whole flash can be read, twice with the same result, also where no other partition is; it cannot be written |
 
 A full run takes about ten minutes on twelve cores. Nothing else heavy may run beside it: the
 OLT works in real time.

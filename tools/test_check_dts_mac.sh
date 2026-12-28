@@ -97,11 +97,29 @@ echo "== the position in the partition table"
 fresh
 # Appending anything after the environment shifts no index, but inserting one
 # before it does -- and this case is about the partition no longer being last.
-# The anchor runs from the cell property to the end of the root node, because a
-# shallower run of closing braces appears twice.
-must_mutate "$(DTS)" $'\t\t\t\t#nvmem-cell-cells = <1>;\n\t\t\t};\n\t\t};\n\t};\n};\n' \
-    $'\t\t\t\t#nvmem-cell-cells = <1>;\n\t\t\t};\n\t\t};\n\n\t\tpartition@7e000 {\n\t\t\tlabel = "afterwards";\n\t\t\treg = <0x07E000 0x200>;\n\t\t};\n\t};\n};\n'
+# Only whole@0, the read-only view of the chip for a backup, may follow.
+must_mutate "$(DTS)" $'\t\twhole@0 {\n' \
+    $'\t\tpartition@7e000 {\n\t\t\tlabel = "afterwards";\n\t\t\treg = <0x07E000 0x200>;\n\t\t};\n\n\t\twhole@0 {\n'
 expect_fail "a partition appended after it" 'last partition'
+
+fresh
+must_mutate "$(DTS)" $'reg = <0x0000000 0x8000000>;\n\t\t\tread-only;' 'reg = <0x0000000 0x8000000>;'
+expect_fail "a writable view of the whole chip" 'not marked read-only'
+
+fresh
+must_mutate "$(DTS)" $'\t\tpartition@7c000 {\n' \
+    $'\t\tother@0 {\n\t\t\treg = <0x0 0x20000>;\n\t\t};\n\n\t\tpartition@7c000 {\n'
+expect_fail "a partition under another name" 'unexpected nodes'
+
+fresh
+$PYTHON - "$(DTS)" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+node = re.search(r"\t\twhole@0 \{\n.*?\n\t\t\};\n", text, re.S).group(0)
+text = text.replace(node, "").replace("\t\tpartition@7c000 {\n", node + "\t\tpartition@7c000 {\n")
+open(sys.argv[1], "w", encoding="utf-8").write(text)
+PY
+expect_fail "the whole chip in front of the others" 'shift the MTD indices'
 
 # ---------------------------------------------------------------------------
 echo "== the cell node"

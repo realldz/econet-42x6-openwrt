@@ -55,6 +55,7 @@ vGP-42X6V1.
 
 | Claim | Label | Basis |
 |---|---|---|
+| The RAM image can read the whole chip, twice with the same result, and cannot write it; a page the ECC cannot repair shows up in the counter | MODEL-TESTED | QEMU `backup` |
 | A session from RAM writes nothing on a unit without UBI in `data` | MODEL-TESTED | QEMU `ram`; every page write is logged by the model |
 | On a unit with OpenWrt's UBI in `data`, only UBI writes, only there | MODEL-TESTED | same; one block in the first run: it was already erased and got its erase counter |
 | `bob`, boot loader and slot A stay as they are over sysupgrade and way back | MODEL-TESTED | QEMU `keep`, `wipe`, `update`, `rollback` |

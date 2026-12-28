@@ -805,6 +805,17 @@
 				#nvmem-cell-cells = <1>;
 			};
 		};
+
+		/*
+		 * The whole chip, to back it up: the partitions above leave out
+		 * bootflag, RAWB and the BMT at the end. Last, so that the
+		 * other partitions keep their numbers.
+		 */
+		whole@0 {
+			label = "nand-backup";
+			reg = <0x0000000 0x8000000>;
+			read-only;
+		};
 	};
 };
 

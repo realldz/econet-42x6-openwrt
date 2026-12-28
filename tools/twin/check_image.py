@@ -356,7 +356,29 @@ def ram(c):
     c.ok(T.SLOT_B + 15000 * 2048 // 0x20000 * 0x20000 in written(d, start), "a write to slot B goes unnoticed: this comparison proves nothing")
 
 
-ALL = [settled, service, tv, limit, host, hang, firstboot, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram] if a.ram else [])
+def backup(c):
+    """The commands of docs/sysupgrade.md for a copy of the whole flash, from the initramfs image."""
+    marks = {x: (b"mark %#x " % x).ljust(64, b".") for x in (0x6900000, 0x6FC0000, 0x75E0000, 0x7FE0000)}      # no other partition covers these
+    d = c.flash(lambda f: [T.put(f, x, m.ljust(T.PAGE, b"\xff")) for x, m in marks.items()]); start = os.path.getsize(d + "/cow"); v = c.vm(d, W + "/ram", light=False)
+    try:
+        n = v.val("sed -n 's/^mtd\\([0-9]*\\): 08000000 .*\"nand-backup\"$/\\1/p' /proc/mtd"); c.need(n.isdigit(), "no partition of 128 MiB")
+        r = [v.val(f"cat /dev/mtd{n}ro | {p}", 200) for p in ("sha256sum", "sha256sum", "wc -c")]
+        c.ok(r[0] and r[0] == r[1] and r[2] == "134217728", f"two reads: {r}")
+        # the power cuts of the first boots leave a torn page in rootfs_data; the counter has to show it, and nothing else
+        e = dict(x.split("=") for x in v.val("for m in /sys/class/mtd/mtd[0-9] /sys/class/mtd/mtd[0-9][0-9]; do [ $(cat $m/name) = nand-backup ] || cat /dev/${m##*/}ro > /dev/null; echo $(cat $m/name)=$(cat $m/ecc_failures); done | tr '\\n' ' '", 120).split())
+        own = ("tclinux_slave", "rootfs", "rootfs_data"); c.note("ECC errors " + str({k: x for k, x in e.items() if x != "0"}))
+        c.ok(len(e) == 13 and all(x == "0" for k, x in e.items() if k not in own + ("nand-backup",)), f"ECC errors outside of our own file system: {e}")
+        c.ok(int(e["nand-backup"]) == 3 * int(e["rootfs_data"]), f"the counter does not add up: {e}")
+        for x, m in marks.items(): c.ok(v.val(f"dd if=/dev/mtd{n}ro bs=2048 skip={x // 2048} count=1 2>/dev/null | head -c 64") == m.decode(), f"{x:#x} is not in the copy")
+        for x, name in ((0, "bootloader"), (T.SLOT_B, "tclinux_slave"), (0x6F00000, "bob")):
+            r = v.val(f"m=$(sed -n 's/^mtd\\([0-9]*\\):.*\"{name}\"$/\\1/p' /proc/mtd); for i in \"/dev/mtd{n}ro bs=131072 skip={x // 0x20000}\" \"/dev/mtd$m bs=131072\"; do dd if=$i count=1 2>/dev/null | md5sum; done | tr '\\n' ' '", 40).split()
+            c.ok(len(r) == 4 and r[0] == r[2], f"{name} differs: {r}")
+        c.ok("RC=0" not in v.sh(f"dd if=/dev/zero of=/dev/mtdblock{n} bs=2048 count=1 conv=notrunc && sync; echo RC=$?") or not written(d, start), "the copy can be written to"); c.healthy(v)
+    finally: v.stop(hard=False)
+    c.ok(not written(d, start) - set(DATA), "something was written")
+
+
+ALL = [settled, service, tv, limit, host, hang, firstboot, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram, backup] if a.ram else [])
 
 
 def main():

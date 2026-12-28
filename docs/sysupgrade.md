@@ -17,8 +17,8 @@ The board has two vendor slots. Slot A (`tclinux`) keeps the stock image; OpenWr
 slot B, `tclinux_slave`, which the vendor dual-image logic selects with the `bootflag` byte
 ([booting.md](booting.md) section 1.3). The board device tree
 ([`en7523-vgp42x6v1.dts`](../openwrt/overlay/target/linux/airoha/dts/en7523-vgp42x6v1.dts)) declares
-seven fixed partitions; `/proc/mtd` on a running OpenWrt reports ten, because `mtdsplit_fit` derives
-three more from slot B at boot:
+seven fixed partitions (and `bob`, `u-boot-env` and `nand-backup`, which lie inside or outside of them); `/proc/mtd` on a running OpenWrt also lists three that
+`mtdsplit_fit` derives from slot B at boot:
 
 | mtd | label | flash offset | size | note |
 |---|---|---|---|---|
@@ -163,6 +163,29 @@ is `mknod /dev/mtd3 c 90 6`.
 
 The only sanctioned write target is slot B, `0x28C0000`-`0x50C0000`, and in practice only through
 `sysupgrade` or `mtd write` on `tclinux_slave`.
+
+### A copy of the whole flash
+
+Make one before the first install, and keep it private: it holds the serial number, the laser
+calibration and passwords of that unit. Without it nobody can restore the raw region above. The vendor
+partitions leave that region out, and the community U-Boot 2026.01 has no command to send a file, so
+use the RAM image. Its last partition, `nand-backup`, is the whole chip, read-only. On the PC:
+
+```
+ssh root@192.168.1.1 'cat /dev/$(sed -n "s/^\(mtd[0-9]*\):.*nand-backup.*/\1/p" /proc/mtd)ro' > nand-1.bin
+```
+
+Run it again as `nand-2.bin`. Both files must have 134217728 bytes and the same checksum. `cat` does
+not report pages that the ECC could not repair, so look at the counter after reading; it must be 0:
+
+```
+grep . /sys/class/mtd/mtd*/ecc_failures
+```
+
+An error only in `rootfs_data` (read `/dev/mtdNro` of each partition to find out) is a torn page in the
+overlay of OpenWrt itself, from a power cut, and does no harm. If anything else fails, do not install
+anything. The copy has no spare area (OOB) and no ECC
+bytes: it is good for `mtd write`, not for a chip programmer in raw mode.
 
 ## 6. Bad blocks and the vendor BMT
 
