@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:50:19 +0700
+Subject: [PATCH] phy: airoha: xpon: restart a receiver that hangs in state 0
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The first log of a vGP-42X6V1 without a fibre shows PHYSTA1[20:18] going back
+and forth between 0 and 2. The driver was written with only state 2 in mind:
+
+- It restarted the receiver only in state 2. One that hangs in state 0 stayed
+  there; with gpon_listen_only the MAC does not restart it either. The vendor
+  driver restarts it in every state but 6, so do the same on boards with
+  programmed oscillators.
+- With the restart overdue in state 0 the work ran on every tick.
+- Each change of the state was worth a line in the log, about 16 a minute, on
+  a console of 115200 baud. Write one line a minute with the number of changes.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 28 ++++++++++++++++++++--------
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 11542a9..2061991 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -263,6 +263,7 @@ struct airoha_xpon_phy {
+ 	unsigned int recovery_failures;
+ 	unsigned long next_recovery;
+ 	u32 last_sta1;
++	unsigned int sta1_changes;	/* since the last report */
+ 	unsigned long last_report;
+ 	bool ready_dumped;
+ 
+@@ -2044,26 +2045,32 @@ static void airoha_xpon_phy_complete_ready_locked(struct airoha_xpon_phy *priv)
+ 	priv->ready_dumped = true;
+ }
+ 
+-/* One line per change and one a minute: a fibre can stay out for days. */
++/*
++ * One line a minute: a fibre can stay out for days, and a receiver without a
++ * signal goes back and forth between the states all the time.
++ */
+ static void airoha_xpon_phy_report_wait_locked(struct airoha_xpon_phy *priv,
+ 					       u32 sta1)
+ {
+ 	bool pma = priv->soc->has_integrated_pma;
+ 
+-	if (sta1 == priv->last_sta1 &&
+-	    time_before(jiffies, priv->last_report + 60 * HZ))
+-		return;
++	if (sta1 != priv->last_sta1)
++		priv->sta1_changes++;
+ 	priv->last_sta1 = sta1;
++	if (time_before(jiffies, priv->last_report + 60 * HZ))
++		return;
+ 	priv->last_report = jiffies;
+ 
+ 	dev_info(priv->dev,
+-		 "xPON PHY wait: state=%lu sta1=%#010x fw=%u int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x\n",
++		 "xPON PHY wait: state=%lu sta1=%#010x fw=%u int=%#010x pma_int=%#010x ctrl0=%#010x serdes0=%#010x changes=%u\n",
+ 		 FIELD_GET(XPON_PHYSTA1_STATE_MASK, sta1), sta1,
+ 		 airoha_xpon_phy_fw_ready(priv),
+ 		 airoha_xpon_phy_read(priv, XPON_INT_STATUS),
+ 		 pma ? airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS) : 0,
+ 		 pma ? airoha_xpon_phy_read(priv, XPON_PMA_CTRL0) : 0,
+-		 pma ? airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0);
++		 pma ? airoha_xpon_phy_read(priv, XPON_SERDES_CTRL0) : 0,
++		 priv->sta1_changes);
++	priv->sta1_changes = 0;
+ }
+ 
+ /* The receiver does not lock although there may be light: restart it. */
+@@ -2143,8 +2150,12 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+ 		 * On EN7523 (no_fec_status_reg), airoha_xpon_phy_los() is
+ 		 * derived from !PHY_READY so !los would always be false while
+ 		 * syncing; allow periodic RX PLL/counter reset in SYNCING state.
++		 *
++		 * A receiver without a signal is also seen in state 0. The
++		 * vendor restarts it whatever the state is, as long as it is
++		 * not ready.
+ 		 */
+-		if (state == XPON_PHYSTA1_SYNCING &&
++		if ((state == XPON_PHYSTA1_SYNCING || priv->pma_ncpo) &&
+ 		    (priv->soc->no_fec_status_reg ||
+ 		     !airoha_xpon_phy_los(priv)) &&
+ 		    (!priv->pma_ncpo ||
+@@ -2211,7 +2222,8 @@ static int airoha_xpon_phy_power_on(struct phy *phy)
+ 	priv->ready_reported = false;
+ 	clear_bit(XPON_PHY_LINK_LOST, &priv->flags);
+ 	priv->last_sta1 = 0;
+-	priv->last_report = jiffies;
++	priv->sta1_changes = 0;
++	priv->last_report = jiffies - 60 * HZ;
+ 	priv->ready_dumped = false;
+ 	priv->next_recovery = jiffies +
+ 		msecs_to_jiffies(XPON_READY_RECOVERY_MS);

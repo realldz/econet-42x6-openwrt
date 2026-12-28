@@ -2,6 +2,7 @@
 /* Life of the GPON drivers on simulated hardware */
 
 #include <kunit/test.h>
+#include <linux/console.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/prandom.h>
@@ -245,6 +246,155 @@ static void test_dark_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, sim.mac_resets, 1);
 	sim.light = SIM_LIGHT;
 	WAIT(test, 5, 3000);
+}
+
+/*
+ * A vGP-42X6V1 without a fibre, 66 s of its kernel log (issue #3 of the
+ * repository): the times at which PHYSTA1 was seen to change between
+ * 0x03000000 and 0x03080000. Only the input is recorded, what the driver makes
+ * of it is what the test looks at.
+ */
+static const struct sim_hunt vgp_dark[] = {
+	{ 0, 0 }, { 1040, 2 }, { 13020, 0 }, { 17200, 2 },
+	{ 22240, 0 }, { 23040, 2 }, { 23110, 0 }, { 24160, 2 },
+	{ 28080, 0 }, { 28110, 2 }, { 31280, 0 }, { 32320, 2 },
+	{ 44400, 0 }, { 45440, 2 }, { 48380, 0 }, { 49440, 2 },
+	{ 56560, 0 }, { 57600, 2 }, { 58400, 0 }, { 58430, 2 },
+	{ 61600, 0 }, { 62650, 2 }, { 63520, 0 }, { 63550, 2 },
+	{ 65680, 0 }, { 66720, 2 },
+};
+
+static struct {
+	unsigned int lines;
+	char last[256];
+} wait_log;
+
+static void wait_log_write(struct console *con, const char *s, unsigned int n)
+{
+	if (!strnstr(s, "xPON PHY wait: ", n))
+		return;
+	wait_log.lines++;
+	strscpy(wait_log.last, s, min_t(size_t, n + 1, sizeof(wait_log.last)));
+}
+
+static struct console wait_console = {
+	.name = "waitlog",
+	.write = wait_log_write,
+	.flags = CON_ENABLED,
+	.index = -1,
+};
+
+static void vgp_dark_board(void)
+{
+	sim.light = SIM_DARK;
+	sim.hunt = vgp_dark;
+	sim.hunt_len = ARRAY_SIZE(vgp_dark);
+	sim.hunt_from = sim.ms;
+	sim.sta1_high = BIT(25) | BIT(24);
+	sim.pma_level = 0x18;
+}
+
+/* No fibre: not ready, dark, quiet, and still there when the light comes. */
+static void test_vgp_dark(struct kunit *test)
+{
+	u32 state, sta1, fw, irq, pma, ctrl0, serdes0;
+	unsigned int reads;
+
+	vgp_dark_board();
+	memset(&wait_log, 0, sizeof(wait_log));
+	register_console(&wait_console);
+	start(test);
+	sim_sleep(10000);
+	reads = sim.sta1_reads;
+	sim_sleep(600000);
+	reads = sim.sta1_reads - reads;
+	console_lock();		/* everything has been printed */
+	console_unlock();
+	unregister_console(&wait_console);
+
+	KUNIT_EXPECT_EQ(test, mac_state(), 1);
+	KUNIT_EXPECT_TRUE(test, sim.tx_disable);
+	KUNIT_EXPECT_EQ(test, sim.tx_changes, 0);
+	KUNIT_EXPECT_EQ(test, sim.mac_resets, 1);
+
+	/* the registers as the driver has set and reported them */
+	kunit_info(test, "%u lines, %u reads, last: %s", wait_log.lines, reads,
+		   wait_log.last);
+	KUNIT_ASSERT_GT(test, wait_log.lines, 0);
+	KUNIT_ASSERT_EQ(test, sscanf(strstr(wait_log.last, "wait: "),
+				     "wait: state=%u sta1=%x fw=%u int=%x pma_int=%x ctrl0=%x serdes0=%x",
+				     &state, &sta1, &fw, &irq, &pma, &ctrl0,
+				     &serdes0), 7);
+	KUNIT_EXPECT_TRUE(test, state == 0 || state == 2);
+	KUNIT_EXPECT_EQ(test, sta1, 0x03000000 | state << 18);
+	KUNIT_EXPECT_EQ(test, fw, 1);
+	KUNIT_EXPECT_EQ(test, irq, 0);
+	KUNIT_EXPECT_EQ(test, pma, 0x18);
+	KUNIT_EXPECT_EQ(test, ctrl0, 0x70000000);
+	KUNIT_EXPECT_EQ(test, serdes0, 0x00100381);
+
+	/* one a minute, and no polling at the rate of the timer */
+	KUNIT_EXPECT_LE(test, wait_log.lines, 12);
+	KUNIT_EXPECT_LE(test, reads, 600 * 25);
+
+	sim.light = SIM_LIGHT;
+	WAIT(test, 5, 6000);
+}
+
+/* Bits 25:24 say nothing about the lock: all of these were seen on boards. */
+static void test_sta1_high(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4; i++) {
+		ponsim_reset();
+		sim.light = SIM_DARK;
+		sim.sta1_high = i << 24;
+		start(test);
+		sim_sleep(20000);
+		KUNIT_EXPECT_EQ_MSG(test, mac_state(), 1, "bits %u", i);
+		KUNIT_EXPECT_EQ(test, sim.tx_changes, 0);
+		sim.light = SIM_LIGHT;
+		WAIT(test, 5, 6000);
+		stop();
+	}
+}
+
+/*
+ * There is light, but the receiver hangs in one state until its restart. Only
+ * the PHY driver can help while the MAC listens.
+ */
+static void test_receiver_stuck(struct kunit *test)
+{
+	static const struct sim_hunt in[] = { { 0, 0 }, { 0, 2 } };
+	unsigned int i, reads;
+
+	for (i = 0; i < ARRAY_SIZE(in); i++) {
+		ponsim_reset();
+		*ponsim_param_listen = true;
+		sim.hunt = &in[i];
+		sim.hunt_len = 1;
+		sim.stuck = true;
+		start(test);
+		/* power-on restarts the receiver as well: hang after it */
+		sim_sleep(1000);
+		KUNIT_ASSERT_TRUE(test, sim.phy_locked);
+		sim.phy_locked = false;
+		sim.stuck = true;
+		sim.phy[0x05f8 / 4] |= BIT(1);
+		reads = sim.sta1_reads;
+		sim_sleep(20000);
+		reads = sim.sta1_reads - reads;
+		kunit_info(test, "state %u: %u reads, stuck %u\n",
+			   in[i].state, reads, sim.stuck);
+		KUNIT_EXPECT_FALSE_MSG(test, sim.stuck,
+				       "receiver never restarted in state %u",
+				       in[i].state);
+		KUNIT_EXPECT_LE(test, reads, 20 * 25);
+		stop();
+		KUNIT_EXPECT_EQ(test, sim.tx_changes, 0);
+		*ponsim_param_listen = false;
+	}
 }
 
 static void test_emergency_stop(struct kunit *test)
@@ -779,6 +929,9 @@ static struct kunit_case cases[] = {
 	KUNIT_CASE_SLOW(test_fibre_pulls),
 	KUNIT_CASE(test_flapping),
 	KUNIT_CASE_SLOW(test_dark_start),
+	KUNIT_CASE_SLOW(test_vgp_dark),
+	KUNIT_CASE_SLOW(test_sta1_high),
+	KUNIT_CASE(test_receiver_stuck),
 	KUNIT_CASE_SLOW(test_emergency_stop),
 	KUNIT_CASE_SLOW(test_listen_only),
 	KUNIT_CASE(test_deactivate),

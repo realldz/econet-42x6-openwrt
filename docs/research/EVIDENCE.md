@@ -20,7 +20,12 @@ vGP-42X6V1.
 | Ethernet, Wi-Fi, persistence, probe of the EN7571 | VERIFIED-SILICON | [status.md](../status.md), with images of `main`, not with this one |
 | An older xPON stack goes from O1 to O2 with fibre and receives nothing | VERIFIED-SILICON | [pon-port.md](../pon-port.md) sections 15 to 21 |
 | Access to `0x1faf0408` and `0x1faf040c` hangs the SoC | VERIFIED-SILICON | same; the driver does not touch them |
-| This image boots on the board | UNKNOWN | never run on hardware |
+| Research preview 1 boots from RAM and its PHY driver runs, without a fibre | VERIFIED-SILICON | a user's board with U-Boot 2026.01, `PHY wait` lines in [issue #3](https://github.com/realldz/econet-42x6-openwrt/issues/3); this version of the image has not been there yet |
+| Without a fibre `PHYSTA1` (`0x1faf0130`) bits 20:18 go back and forth between 0 and 2; `PMA_INT` is `0x18`, `CTRL0` `0x70000000`, `SERDES_CTRL0` `0x00100381` | VERIFIED-SILICON | same log, 67 s |
+| Bits 20:18 are one field, 6 is "ready"; bit 19 alone has no meaning | SOURCE-VERIFIED | vendor firmware and public vendor source; state 0 has no name anywhere |
+| The change between 0 and 2 is the receiver looking for a signal | HYPOTHESIS | it does not follow the restarts of the driver |
+| Bits 25:24 of `PHYSTA1`, bits 2 to 4 of `PMA_INT` | UNKNOWN | in no source; seen in different values with and without lock |
+| A receiver that hangs in state 0 is restarted, and the log stays at one line a minute | MODEL-TESTED | ponsim `test_receiver_stuck`, `test_vgp_dark` (the recorded times as input), `test_sta1_high` |
 | The board stayed in O2 because of `SSR3`, the late PHY reset, the PMA setup or the pads | HYPOTHESIS | the four differences from the vendor bring-up |
 | PHY bring-up, VCO band search and lock handler write what the vendor firmware writes, in the same order, for 25 and 40 MHz | SOURCE-VERIFIED | vendor function in an emulator against this driver: [phy-order](logs/phy-order.txt) |
 | PLOAM state machine agrees with the vendor handlers: 2478 cases, 48 differences, all explained | SOURCE-VERIFIED | [ploam-matrix](logs/ploam-matrix.txt) |

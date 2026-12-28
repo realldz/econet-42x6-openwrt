@@ -22,6 +22,8 @@
 
 #define DEAD		0xdeadbeef
 #define LOCK_MS		15
+/* what two boards show around the bits that the driver writes */
+#define SERDES_CTRL0_RESET	0x00100380
 
 #define PHY(reg)	sim.phy[(reg) / 4]
 #define MAC(reg)	sim.mac[(reg) / 4]
@@ -133,9 +135,25 @@ static bool sim_phy_set_up(void)
 		(PHY(0x4130) == ncpo && PHY(0x4148) == ncpo));
 }
 
+/* A receiver without a signal does not stay in one state. */
+static u32 sim_hunt_state(void)
+{
+	unsigned int t, i;
+	u32 state = 2;
+
+	if (!sim.hunt)
+		return state;
+	t = sim.ms - sim.hunt_from;
+	if (sim.hunt[sim.hunt_len - 1].ms)	/* the recording, again and again */
+		t %= sim.hunt[sim.hunt_len - 1].ms;
+	for (i = 0; i < sim.hunt_len && sim.hunt[i].ms <= t; i++)
+		state = sim.hunt[i].state;
+	return state;
+}
+
 static void sim_update_light(void)
 {
-	bool can = sim.light == SIM_LIGHT && sim_phy_set_up();
+	bool can = sim.light == SIM_LIGHT && !sim.stuck && sim_phy_set_up();
 	u32 state;
 
 	if (!can) {
@@ -153,9 +171,8 @@ static void sim_update_light(void)
 			PHY(0x05f8) |= BIT(5);
 		}
 	}
-	state = sim.phy_locked ? 6 : 2;
-	PHY(0x0130) = (PHY(0x0130) & ~GENMASK(20, 18)) | BIT(24) |
-		      FIELD_PREP(GENMASK(20, 18), state);
+	state = sim.phy_locked ? 6 : sim_hunt_state();
+	PHY(0x0130) = sim.sta1_high | FIELD_PREP(GENMASK(20, 18), state);
 }
 
 /* The laser follows the grants of the OLT. */
@@ -427,8 +444,12 @@ static u32 sim_phy_read(u32 reg)
 	}
 	switch (reg) {
 	case 0x0130:
+		sim.sta1_reads++;
 		sim_update_light();
 		break;
+	case 0x4800:	/* bit 6: the PMA sees a signal */
+		return PHY(reg) | sim.pma_level |
+		       (sim.light != SIM_DARK ? BIT(6) : 0);
 	case 0x4150:
 		return 0xb;
 	case 0x4154:
@@ -462,6 +483,8 @@ static void sim_phy_write(u32 reg, u32 val)
 		if (val & BIT(31)) {	/* the receiver starts over */
 			sim.phy_locked = false;
 			sim.lock_at = 0;
+			sim.stuck = false;
+			sim.pll_resets++;
 		}
 		break;
 	case 0x0234:
@@ -491,6 +514,7 @@ static void sim_set_reset(unsigned int id, bool on)
 			sim.phy_resets++;
 		if (on && !sim.phy_reset) {
 			memset(sim.phy, 0, sizeof(sim.phy));
+			PHY(0x4200) = SERDES_CTRL0_RESET;
 			sim.phy_locked = false;
 			sim.lock_at = 0;
 		}
@@ -865,6 +889,12 @@ void ponsim_reset(void)
 	sim.light = SIM_LIGHT;
 	sim.xtal_25m = false;
 	sim.needs_ncpo = false;
+	PHY(0x4200) = SERDES_CTRL0_RESET;
+	sim.hunt = NULL;
+	sim.stuck = false;
+	sim.sta1_high = BIT(24);
+	sim.pma_level = 0;
+	sim.sta1_reads = sim.pll_resets = 0;
 	sim.rearm_ms = 5;
 	memcpy(sim.serial, "SIMU\x12\x34\x56\x78", 8);
 	sim.mpi_stuck = sim.gem_stuck = sim.ploamu_stuck = false;

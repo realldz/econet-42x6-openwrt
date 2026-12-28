@@ -167,12 +167,13 @@ def test_report(b):
     (b.root / "proc/uptime").write_text("77.1 1.0\n")
     (b.root / "klog").write_text(
         "[    1.0] phy: EN7523 PMA: 40 MHz crystal, NCPO 0x3e353f7c\n"
+        "[    1.5] phy: xPON PHY wait: state=2 sta1=0x03080000 fw=1 changes=16\n"
         "[    2.0] xpon: GPON netdev link ready: serial=4142434401ef2345 01:ef:23:45 "
         "ABCD-01EF2345 from 02:11:22:33:44:55\n")
     out = b.sh([str(b.root / "gpon-report"), "0"])
     text = out.stdout
     check("the report ends well", out.returncode == 0, text)
-    for s in ("40 MHz crystal", "MAC +0, PHY +?", "PLOAM messages: +0 (messages=41", "bit errors: +0",
+    for s in ("40 MHz crystal", "state=2 sta1=0x03080000", "MAC +0, PHY +?", "PLOAM messages: +0 (messages=41", "bit errors: +0",
               "state=operational", "state: 5", "<MAC>", "<SERIAL>", "== kernel"):
         check(f"the report has {s!r}", s in text, text)
     for s in (SERIAL, "01ef2345", "01:ef:23:45", "hunter2", "02:11:22", "41424344"):

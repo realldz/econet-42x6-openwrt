@@ -55,6 +55,7 @@ report() {
 	echo "== S3 PHY"
 	log 'xPON PHY configured: '
 	log 'xPON PHY ready: '
+	log 'xPON PHY wait: '
 
 	echo "== S4 receiver, over $T s"
 	for d in /sys/class/xpon/*; do

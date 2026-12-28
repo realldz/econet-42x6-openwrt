@@ -15,8 +15,8 @@ Everything else needs `--with-pon`: the driver sources in `files/`, the hooks
 service in `base-files/`. The board device tree describes the hardware
 (`en7523-vgp42x6v1.dts` + `en7523-vgp42x6v1-pon.dtsi`).
 
-**State:** tested in simulation and against the vendor firmware; not on a real
-vGP-42X6V1 yet. The first use is described in
+**State:** tested in simulation and against the vendor firmware. On a real
+vGP-42X6V1 only the start without a fibre was seen. The first use is described in
 [docs/gpon-bringup.md](../../docs/gpon-bringup.md), the port itself in
 [docs/pon-port.md](../../docs/pon-port.md).
 
@@ -57,7 +57,7 @@ One change per patch; the commit messages say why. Origin, scope and test state 
 
 | Patches | What |
 |---|---|
-| `01`..`03`, `27` | PHY: oscillators per board (`airoha,pma-ncpo`), downstream counters, interrupt, status dump without `0x021c` |
+| `01`..`03`, `27`, `39` | PHY: oscillators per board (`airoha,pma-ncpo`), downstream counters, interrupt, status dump without `0x021c`, restart in every state but ready |
 | `04`..`15`, `25`, `26` | MAC and PLOAM: link loss, emergency stop, MPI around a reset, burst overhead, address checks, dying gasp, whole messages |
 | `16`..`18`, `29` | EN7571: I2C errors, safety latches, optional software loop |
 | `19`..`24`, `28` | OMCI against G.988: MIB sync, attributes, alarms, performance counters, untagged frames; KUnit tests; no transmission without a real serial number |

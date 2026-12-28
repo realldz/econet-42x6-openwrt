@@ -82,6 +82,23 @@ insmod airoha-xpon gpon_listen_only=0 gpon_vendor_overhead=1      # S7, LASER ON
 The driver by itself only listens. `gpon_listen_only=0`, which mode `on` passes, is the one
 switch that lets it send, and only with a serial number and a laser calibration.
 
+### What the PHY reports without a fibre
+
+This is normal and no fault (seen on a real board):
+
+    xPON PHY wait: state=0 sta1=0x03000000 fw=1 int=0x00000000 pma_int=0x00000018 ctrl0=0x70000000 serdes0=0x00100381
+    xPON PHY wait: state=2 sta1=0x03080000 ...
+
+`state` is bits 20:18 of `sta1`. Only 6 means ready; without light it changes between 0 and 2.
+With light on the fibre expect bit 6 in `pma_int`, then `xPON PHY ready`; the vendor calls the bit
+`PMA_RX_SD`, and a sister board (GW040-NS) sets it with light. It is a fault if, with a level the
+power meter confirms:
+
+* bit 6 is missing: the light does not reach the receiver (connector, optical front end, pads);
+* bit 6 is there and `state` does not become 6: the clock recovery does not lock (oscillator values, crystal);
+* bit 0 or 1 of `pma_int` is set: an oscillator is at its limit;
+* `ctrl0` or `serdes0` differ from the values above: the setup of the PMA did not arrive.
+
 ## 4. Using it
 
 The PON port is `eth1`. The OLT decides which VLANs pass; a PPPoE line on VLAN 11,

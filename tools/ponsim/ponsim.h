@@ -52,6 +52,12 @@ enum olt_popup {
 	OLT_POPUP_ONE,		/* directed, straight back to O5 */
 };
 
+/* From this time on PHYSTA1[20:18] holds this value. */
+struct sim_hunt {
+	unsigned int ms;
+	u8 state;
+};
+
 struct olt {
 	enum olt_state state;
 	enum olt_popup popup;
@@ -102,6 +108,14 @@ struct ponsim {
 	enum sim_light light;
 	bool xtal_25m;
 	bool needs_ncpo;	/* no lock without the oscillator values */
+	const struct sim_hunt *hunt;	/* receiver without a signal */
+	unsigned int hunt_len;
+	u64 hunt_from;
+	bool stuck;		/* no lock before the receiver restarts */
+	u32 sta1_high;		/* bits 25:24 of PHYSTA1, meaning unknown */
+	u32 pma_level;		/* PMA interrupt bits that stay set */
+	unsigned int sta1_reads;
+	unsigned int pll_resets;
 	u8 serial[8];
 
 	/* faults */
