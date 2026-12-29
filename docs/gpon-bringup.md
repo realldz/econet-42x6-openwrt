@@ -57,9 +57,9 @@ Stop at the first step that does not give the expected result, and keep the repo
 | # | Mode, fibre | Do | Expected | If not |
 |---|---|---|---|---|
 | S1 | `listen`, no fibre | `gpon-report` | a line `EN7523 PMA: 25 MHz` or `40 MHz crystal` | device tree or SCU mapping |
-| S2 | same | same report | `SCU after:` with bits 14:13 of `SSR3` = 0; keep the `before` line, it shows what the bootloader left | the PON lanes are still SGMII |
+| S2 | same | same report | `ssr3` in `now(...)` with bits 14:13 = 0; `bootloader(...)` in the same line is what the board started with | the PON lanes are still SGMII |
 | S3 | vendor firmware in O5 | read `0x1faf412c`, `4130`, `4100`, `01f8`, `4150`, `0130` there | compare with `docs/pon-port.md`, section 22 | wrong PMA setup for this board |
-| S4 | `listen`, fibre | **first** measure `off` and `listen` with the power meter: no light. Then connect the fibre, `gpon-report 60` | PHY ready, PLOAM messages rising, bits 1 (0x2) and more in `types` | ready but no message: MAC side. Not ready: go to S5 |
+| S4 | `listen`, fibre | **first** measure with the power meter, from power-on through the boot loader until a minute after the boot, then a `reboot`: no light at any time, in `off` and in `listen`. Then connect the fibre, `gpon-report 60` | PHY ready, PLOAM messages rising, bits 1 (0x2) and more in `types` | ready but no message: MAC side. Not ready: go to S5 |
 | S5 | `listen`, fibre | leave it for an hour, `gpon-report 60` | ready once, no PHY interrupts, few bit errors | try `en7523_pma_ncpo=0`, see below |
 | S6 | power meter, no OLT | measure in `off`, `listen`, and `on` without an OLT | no light at all: without Upstream_Overhead an ONU must not send | do not connect this unit to a network |
 | S7 | `on`, a test OLT | `gpon-report` | `state: 5` within seconds | note the state it stays in, then `gpon_vendor_overhead` |
@@ -98,6 +98,10 @@ power meter confirms:
 * bit 6 is there and `state` does not become 6: the clock recovery does not lock (oscillator values, crystal);
 * bit 0 or 1 of `pma_int` is set: an oscillator is at its limit;
 * `ctrl0` or `serdes0` differ from the values above: the setup of the PMA did not arrive.
+
+The optical front end reports `alarm: 0x0015` then: transmit power, bias current and receive power are
+low, because the laser is off and there is no light. A receive power of `0x0001` (-40 dBm) is the
+bottom of the scale, not a measurement. Any other bit is worth a report.
 
 ## 4. Using it
 

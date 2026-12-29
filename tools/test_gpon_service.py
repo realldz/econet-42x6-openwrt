@@ -40,7 +40,7 @@ STUBS = {
     "insmod": 'echo "$*" >> @/insmod; [ ! -e @/broken ] || exit 1; mkdir -p @/sys/module/airoha_xpon',
     "rmmod": 'echo "rmmod $*" >> @/insmod; rmdir @/sys/module/airoha_xpon',
     "logger": 'echo "$*" >> @/log',
-    "sleep": '[ "$1" != 120 ] || echo $$ > @/settling; exec /bin/sleep "$([ "$1" = 120 ] && echo 0.4 || echo 0)"',
+    "sleep": '[ ! -e @/klog.late ] || mv @/klog.late @/klog; [ "$1" != 120 ] || echo $$ > @/settling; exec /bin/sleep "$([ "$1" = 120 ] && echo 0.4 || echo 0)"',
     "sync": ":",
     "uci": "echo listen",
     "dmesg": "cat @/klog",
@@ -161,12 +161,22 @@ def test_report(b):
     (dev / "gpon_ploam_rx").write_text("messages=41 dropped=0 types=0x100042\n")
     (dev / "gpon_bip").write_text("active=1 session=2 total=7 session_total=3\n")
     (xpon / "state").write_text("operational\n")
+    # What a vGP-42X6V1 without a fibre showed.
+    eth = b.root / "sys/bus/platform/devices/1fb50000.ethernet/net/eth1"
+    (eth / "statistics").mkdir(parents=True)
+    (eth / "operstate").write_text("down\n")
+    (eth / "carrier").mkdir()  # reading fails as long as the interface is down
+    diag = b.root / "sys/kernel/debug/0-0070/diag"
+    diag.parent.mkdir(parents=True)
+    diag.write_text("ddmi rx_pwr: 0x0001\nready:       1 (tx_enabled=0 tx_fault=0)\nalarm:       0x0015\n")
     (b.root / "proc/interrupts").write_text(
         "           CPU0       CPU1\n"
         " 34:         12          3    GICv3  74 Level     xpon-mac\n")
     (b.root / "proc/uptime").write_text("77.1 1.0\n")
     (b.root / "klog").write_text(
         "[    1.0] phy: EN7523 PMA: 40 MHz crystal, NCPO 0x3e353f7c\n"
+        "[    1.2] phy: EN7523 SCU configure: bootloader(ctrl0=0xdeadbeef,not decoded ctrl1=0x00000000 "
+        "ssr3=0xe0002820 iomux=0x00000001) now(ssr3=0xe0000820)\n"
         "[    1.5] phy: xPON PHY wait: state=2 sta1=0x03080000 fw=1 changes=16\n"
         "[    2.0] xpon: GPON netdev link ready: serial=4142434401ef2345 01:ef:23:45 "
         "ABCD-01EF2345 from 02:11:22:33:44:55\n")
@@ -174,10 +184,17 @@ def test_report(b):
     text = out.stdout
     check("the report ends well", out.returncode == 0, text)
     for s in ("40 MHz crystal", "state=2 sta1=0x03080000", "MAC +0, PHY +?", "PLOAM messages: +0 (messages=41", "bit errors: +0",
-              "state=operational", "state: 5", "<MAC>", "<SERIAL>", "== kernel"):
+              "ssr3=0xe0002820", "alarm bits:  tx-power-low tx-bias-low rx-power-low", "-> normal with the laser off",
+              "eth1: carrier=down", "state=operational", "state: 5", "<MAC>", "<SERIAL>", "== kernel"):
         check(f"the report has {s!r}", s in text, text)
     for s in (SERIAL, "01ef2345", "01:ef:23:45", "hunter2", "02:11:22", "41424344"):
         check(f"the report hides {s!r}", s.lower() not in text.lower(), text)
+    diag.write_text("alarm:       0x0410\n")
+    (b.root / "klog.late").write_text("[    9.0] phy: xPON PHY wait: state=6 late\n")
+    text = b.sh([str(b.root / "gpon-report"), "0"]).stdout
+    check("a laser fault is named and not called normal",
+          "rx-power-low tx-fault" in text and "-> normal" not in text, text)
+    check("the receiver line is from the end of the wait", "state=6 late" in text, text)
     check("a bad argument is refused", b.sh([str(b.root / "gpon-report"), "x"]).returncode == 2)
 
 

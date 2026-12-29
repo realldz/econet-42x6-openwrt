@@ -30,6 +30,11 @@ vGP-42X6V1.
 | PHY bring-up, VCO band search and lock handler write what the vendor firmware writes, in the same order, for 25 and 40 MHz | SOURCE-VERIFIED | vendor function in an emulator against this driver: [phy-order](logs/phy-order.txt) |
 | PLOAM state machine agrees with the vendor handlers: 2478 cases, 48 differences, all explained | SOURCE-VERIFIED | [ploam-matrix](logs/ploam-matrix.txt) |
 | Clock and reset: crystal strap, `SSR3` in GPON mode, no PHY reset after the setup | SOURCE-VERIFIED, MODEL-TESTED | same, and the model withholds the signal if one is wrong |
+| 25 MHz crystal, NCPO `0x63886595`; `SSR3` goes from `0xe0002820` to `0xe0000820`; `FW_READY`, `CTRL0`, `SERDES0`, `TDCSET2` as in the tables | SILICON-VERIFIED | preview 2 on a board without a fibre |
+| `0x1fb00860` reads `0xdeadbeef`: nothing there | SILICON-VERIFIED | same, and the GW040-NS |
+| Alarm `0x0015` with the laser off and no light: three thresholds, no fault | SOURCE-VERIFIED | thresholds in the EN7571 driver |
+| The transmitter cannot come on again while the system goes down | MODEL-TESTED | ponsim `test_shutdown`; it fails without 970-40 |
+| `TX_DISABLE` from power-on until the driver loads (about 34 s) | UNKNOWN | power meter from power-on, step S4 |
 | The receiver locks on this board | UNKNOWN | step S4 |
 | O1 to O5, ranging, password, keys, OMCI channel | MODEL-TESTED | ponsim, QEMU `service` |
 | O6 Popup, loss of signal, 100 and more fibre pulls, reconnect | MODEL-TESTED | ponsim `test_popup`, `test_fibre_pulls`, `test_flapping`, `test_chaos`; QEMU `service` |

@@ -843,6 +843,36 @@ static void test_restart(struct kunit *test)
 	wait_service(test, 6000);
 }
 
+/*
+ * Reboot: the drivers are shut down but stay, with their works and interrupts,
+ * and the OLT goes on. Any state may be the one in which it happens.
+ */
+static void test_shutdown(struct kunit *test)
+{
+	unsigned int ms, on = 0;
+	int i;
+
+	for (i = 0; i < 24; i++) {
+		start(test);
+		sim_sleep(i & 1 ? get_random_u32_below(1500) : 4000);
+		xpon_dev->bus->shutdown(xpon_dev);
+		KUNIT_EXPECT_TRUE(test, sim.tx_disable);
+		sim.light = i % 3 ? SIM_LIGHT : SIM_DARK;
+		for (ms = 0; ms < 8000; ms++) {
+			if (ms == 2000)
+				sim.light = SIM_LIGHT;
+			if (ms == 6000)
+				phy_dev->bus->shutdown(phy_dev);
+			sim_sleep(1);
+			on += !sim.tx_disable;
+		}
+		KUNIT_ASSERT_EQ_MSG(test, on, 0, "sends after shutdown, round %d", i);
+		stop();
+	}
+	start(test);
+	wait_service(test, 6000);
+}
+
 /* Everything at once, for a while; it has to come back in the end. */
 static void test_chaos(struct kunit *test)
 {
@@ -948,6 +978,7 @@ static struct kunit_case cases[] = {
 	KUNIT_CASE(test_iptv),
 	KUNIT_CASE(test_oscillators),
 	KUNIT_CASE(test_restart),
+	KUNIT_CASE_SLOW(test_shutdown),
 	KUNIT_CASE_SLOW(test_chaos),
 	{}
 };

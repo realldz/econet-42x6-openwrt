@@ -55,6 +55,7 @@ The last column uses the words of [EVIDENCE.md](EVIDENCE.md). "Ran on silicon" r
 | `970-03` | phy: airoha: xpon: EN7523: use the PHY interrupt | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-27` | phy: airoha: xpon: leave 0x021c alone on EN7523 in the status dump too | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-39` | phy: airoha: xpon: restart a receiver that hangs in state 0 | Trương Phạm Gia Nguyên | MODEL-TESTED |
+| `970-40` | phy: airoha: xpon: keep the transmitter off when the system goes down | Trương Phạm Gia Nguyên | MODEL-TESTED |
 
 ### Optical frontend
 

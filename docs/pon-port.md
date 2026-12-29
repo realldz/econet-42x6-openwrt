@@ -894,17 +894,20 @@ emulator, on made-up register contents, and every register write was recorded. N
 vendor code is used here; what follows are register facts.
 
 **Why the board stayed in O2.** Four differences between the state in section 19 and
-the vendor bring-up, most likely first. None is confirmed on hardware:
+the vendor bring-up, most likely first. None is confirmed as the reason on hardware:
 
-1. `SSR3` (`0x1fb00094`) bits 14:13 were left at 2 (SGMII) by the PCS driver, so the
-   lanes did not belong to the PON block. The device tree no longer attaches the PCS
+1. `SSR3` (`0x1fb00094`) bits 14:13 were not 0, so the lanes did not belong to the PON
+   block. A board started with preview 2 reads `0xe0002820` there before the driver
+   runs, that is 1 (USXGMII), and `0xe0000820` after. The device tree no longer attaches the PCS
    and the MAC driver selects GPON.
 2. The reset of the PHY was pulsed after its configuration.
 3. The PMA setup is per board. The vendor firmware of the vGP-42X6V1 programs the
    oscillators; that of the GW040-NS does not, and the GW040-NS does not lock when
    it is done anyway.
-4. `0x1fb0092c` bit 2 and `0x1fb00860` bit 10 stayed set; the PON pads are routed in
-   the NP-SCU (`0x1fa20218`), not in the SCU.
+4. The PON pads are routed in the NP-SCU (`0x1fa20218`), not in the SCU. The vendor
+   driver also clears `0x1fb0092c` bit 2 and `0x1fb00860` bit 10. On this board the first
+   is 0 already, and the second address reads `0xdeadbeef`: there is no register, the
+   value means nothing (same on the GW040-NS).
 
 **PHY registers after the vendor bring-up in GPON mode** (offsets in `0x1faf0000`),
 for step S3 of [gpon-bringup.md](gpon-bringup.md):
