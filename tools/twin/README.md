@@ -40,6 +40,7 @@ needs `strict-pma=on`, which a test without a driver cannot satisfy; `check_imag
 | `stop` | the OLT disables the ONU, the plug is pulled, the unit stays dark until it is allowed again |
 | `hang`, `settled` | boots that end early leave the driver out once; a boot that lives long enough resets the count |
 | `firstboot` | the power goes during the very first boot, before there is an overlay volume: the next boot still has a LAN and a writable root |
+| `noubi` | no settings volume in `data`: starts with the defaults after a reboot and a power cut, with LAN; the commands of `docs/sysupgrade.md`, section 6a, make the volume, and settings then stay |
 | `nocal`, `noserial` | without calibration or serial number the unit never sends |
 | `deadadc` | the ADC of the laser driver reads 0 |
 | `xtal40` | a board with the 40 MHz crystal |

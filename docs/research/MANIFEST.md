@@ -15,19 +15,24 @@
 |---|---|
 | `config` | `925d6bc17b494cc6e4e066abd75e2091147da2f7bfb9df5a3b58d60e91db53aa` |
 | `kernel.config` | `e892856ee01d18a2009064047bc9fb78eeb3cb3e77d2643102f483af1f52c1f4` |
-| `openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin` | `b672de131e37eea37339db732462b6c2de22ce3fce252f481d9cd40902e52a88` |
+| `openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin` | `a50e2ba71d61e6642ab39282743f15a09de58ae3015454fb1374b6120a1842ef` |
+| `openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin` | `83e26fbba52d981868187d18f97c09126b11faa197141234815856ed7c3a516d` |
 | `openwrt-airoha-en7523-econet_vgp-42x6v1.manifest` | `1cf68e698ae45635bb69789ab1beec8845aaeeeac46662c1d3e336fc251ac69e` |
 | `config.diffconfig` | `c849d0bf304848f2ac209d395f1273e0094b83cc9124caffaecddebfeffa83ba` |
 
 `sources.sha256` in the prerelease lists every patch and file of the kernel target as it was built
-(329 files, sum of the list `266b8167f6d48af062c98ea815f3b94532b7d70b7a0f98efdb36a527ca61692b`).
+(331 files, sum of the list `14952564506721eb9b8cac7be05787869566ac69e2c5faa51ea4d84a4672d11c`).
+
+## The sysupgrade image
+
+EXPERIMENTAL. Writing, upgrade, downgrade and power cuts are MODEL-TESTED. One owner tested the way back
+to the vendor firmware on a real board, with another image. This image ran on no board. See
+`docs/sysupgrade.md`, section 6a.
 
 ## Not published
 
-* The sysupgrade image. Upgrade and way back are only MODEL-TESTED, and what the boot loader does after
-  a failed boot is UNKNOWN.
 * Vendor firmware, flash copies, and anything read from a unit.
-* The QEMU patches used for [qemu.txt](logs/qemu.txt).
+* The QEMU patches used for `qemu.txt` in `test-logs.tar.gz`.
 
 ## Firmware inside the image
 

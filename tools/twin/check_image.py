@@ -274,6 +274,34 @@ def firstboot(c):
         finally: v.stop()
 
 
+def noubi(c):
+    """No UBI in "data", section 6a of docs/sysupgrade.md: usable but forgetful. Its commands make the volume, then settings stay."""
+    d = f"{W}/{c.name}"; os.makedirs(d, exist_ok=True); T.make_nand(d + "/nand", a.image)
+    if os.path.exists(d + "/cow"): os.unlink(d + "/cow")
+    # boot: the overlay it must have, the hostname it must have (None: the default), what is done, how it ends
+    for i, (fs, keep, do, end) in enumerate((("jffs2", None, "set", "reboot"), ("tmpfs", None, "set", "cut"), ("tmpfs", None, "make", "reboot"),
+                                             ("ubifs", None, "set", "reboot"), ("ubifs", "KEEP3", "set", "cut"), ("ubifs", "KEEP4", "", "stop"))):
+        v = c.vm(d, W + "/new", tag=f".{i}", light=False)
+        try:
+            for _ in range(60 if fs == "jffs2" else 1):     # it is formatted in the background
+                r = v.sh("ls /tmp/.fstools-overlay-recovery; grep overlay /proc/mounts")
+                now = "tmpfs" if "/tmp/.fstools-overlay-recovery\n" in r else (re.search(r"\S+ /overlay (\w+)", r) or ["", "none"])[1]
+                if now == fs: break
+                time.sleep(2)
+            c.need(now == fs, f"boot {i}: overlay is {now}, not {fs}"); h = v.val("uci get system.@system[0].hostname")
+            c.ok(h == (keep or "OpenWrt"), f"boot {i}: hostname {h}"); c.ok(v.val("ip -4 -o addr show br-lan | grep -c inet") == "1", f"boot {i}: no LAN")
+            if do == "set": v.sh(f"uci set system.@system[0].hostname=KEEP{i}; uci commit; sync", 30)
+            if do == "make":
+                c.ok('mtd7: 01400000 00020000 "data"' in v.sh("grep data /proc/mtd"), "mtd7 is not data")
+                r = v.sh("ubiformat /dev/mtd7 -y && ubiattach -p /dev/mtd7; ubimkvol /dev/ubi0 -N rootfs_data -m && sync && echo MA'DE'", 60); c.need("MADE" in r, r[-200:])
+            c.healthy(v)
+            if end == "reboot":
+                os.write(v.m, b"reboot\n"); t = time.time() + 90
+                while v.q.poll() is None and time.time() < t: v.until("never matches", 0.5)
+                c.need(v.q.poll() is not None, "no reboot")
+        finally: v.stop()
+
+
 def deadadc(c):
     v = c.vm(c.flash(), chip=T.CHIP + ["adc-dead=on"])
     try:
@@ -378,7 +406,7 @@ def backup(c):
     c.ok(not written(d, start) - set(DATA), "something was written")
 
 
-ALL = [settled, service, tv, limit, host, hang, firstboot, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram, backup] if a.ram else [])
+ALL = [settled, service, tv, limit, host, hang, firstboot, noubi, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram, backup] if a.ram else [])
 
 
 def main():

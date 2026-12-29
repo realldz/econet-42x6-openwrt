@@ -66,6 +66,7 @@ vGP-42X6V1.
 | `bob`, boot loader and slot A stay as they are over sysupgrade and way back | MODEL-TESTED | QEMU `keep`, `wipe`, `update`, `rollback` |
 | Random data and images for other boards are refused | MODEL-TESTED | same, `tools/test_platform_check_image.sh` |
 | A power cut during the first boot leaves a system with LAN | MODEL-TESTED | QEMU `firstboot` |
+| Without a UBI volume in `data` no setting survives a reboot, the system still starts | MODEL-TESTED; the same JFFS2 fault was seen on a GW040-NS | QEMU `noubi` |
 | 64 of 1024 blocks could read back with a wrong bad-block state on 32-bit | SOURCE-VERIFIED | `963`; found with UBSAN |
 | The place of the MAC address in the U-Boot environment differs between units (0x19F, 0x372, 0xD4) | SOURCE-VERIFIED | read from a flash copy of a second unit; the DTS knows 0x19F only |
 | Behaviour with worn blocks and the vendor's block table on the real chip | UNKNOWN | |

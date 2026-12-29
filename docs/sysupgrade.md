@@ -220,6 +220,75 @@ dispatch, keep any `mediatek,bmt-remap-range` away from the raw region `0x690000
 check from the log that the driver *reads* the existing table instead of rewriting it. **None of that
 has been tried** -- see section 9.
 
+## 6a. First installation with U-Boot 2026.01
+
+**EXPERIMENTAL.** One owner has replaced the vendor boot loader by a community build of U-Boot 2026.01
+and started OpenWrt from slot B with it; the same owner went back to the vendor firmware and forth
+again several times, by writing the 512 KiB boot loader over the UART, with neither slot erased. That
+part is SILICON-VERIFIED on one unit. With an image of this branch it is not tried yet.
+
+Needed first, and no installation without all of it:
+
+1. a serial console, and the way to write the boot loader over the UART tried at least once;
+2. the original boot loader of this unit (`mtd0`, 512 KiB) stored on the PC;
+3. a copy of the whole flash, made and checked as in section 5 with the RAM image;
+4. slot A still holds the vendor firmware: `head -c 4 /dev/mtd2 | hexdump -C` shows `48 44 52 32`.
+
+Then, from the RAM image, not from U-Boot:
+
+```
+sha256sum /tmp/image.bin        # compare with SHA256SUMS of the release
+sysupgrade -T /tmp/image.bin    # must print nothing
+sysupgrade -n /tmp/image.bin    # writes slot B only
+```
+
+U-Boot has to load the FIT from slot B. This reads the whole slot, so it does not depend on the size
+of the image:
+
+```
+mtd read spi-nand0 0x88000000 0x28C0000 0x2800000; bootm 0x88000000
+```
+
+Type it by hand for the first boot. Put it into `bootcmd` only when that worked.
+
+**Never** run `mtd erase spi-nand0 0x28C0000 0x5340000`, which one guide has. The last number is a
+length: it erases up to `0x7C00000`, with the `bob` block (GPON serial number and laser calibration),
+`bootflag` and `RAWB`. Nothing brings these back but the copy from step 3.
+
+**Settings are not kept at first.** They need a UBI volume in `data` (mtd7). Without it the first boot uses
+JFFS2 in slot B, and that does not survive a reboot on this flash: JFFS2 writes a marker into the spare
+area of a block and the data later, but both share one ECC code in the W25N01K, so the next mount fails
+(`cannot read OOB for EB at ..., error -74`). From the second boot on, the system starts with the defaults
+of the image, on a RAM overlay; LAN and SSH work, nothing on the flash is erased.
+
+For a test that is enough, and `data` stays as the vendor firmware left it. To keep settings, make the
+volume once, from the installed system. **This erases `data`, where the vendor firmware keeps its
+settings.** Whether that firmware builds `data` again by itself is UNKNOWN, so do it only with the checked
+copy from step 3, which can bring it back.
+
+```
+grep data /proc/mtd                        # must show mtd7: 01400000 00020000 "data"
+ubiformat /dev/mtd7 -y && ubiattach -p /dev/mtd7
+ubimkvol /dev/ubi0 -N rootfs_data -m && sync && reboot
+```
+
+After the reboot `grep overlay /proc/mounts` must say `ubifs`. Then a sysupgrade without `-n` keeps the
+settings too.
+
+**Way back.** Vendor firmware: write the original boot loader back, slot A is untouched. OpenWrt that
+does not start: boot the RAM image and install again. Slot B with bad blocks: see section 6; the kernel
+does not read the table of the vendor, so with entries in that table do not install.
+
+| Step | State |
+|---|---|
+| U-Boot 2026.01 starts a FIT from slot B | SILICON-VERIFIED, one unit, another image |
+| back to the vendor firmware and forth | SILICON-VERIFIED, one unit, before this image |
+| only slot B is written, power cut while writing, installing again, upgrade, downgrade | MODEL-TESTED |
+| wrong, cut off, changed or too large image is refused | MODEL-TESTED |
+| without the UBI volume: starts with the defaults after every reboot, LAN works | MODEL-TESTED; the same JFFS2 fault was seen on a GW040-NS |
+| the commands for the UBI volume; settings over reboot and power cut with it | MODEL-TESTED |
+| any of it with this image on a board | UNKNOWN |
+
 ## 7. Upgrading without losing state, and verifying the flash
 
 Copy the image to the board and let `sysupgrade` do the work. Do **not** pass `-n`:
