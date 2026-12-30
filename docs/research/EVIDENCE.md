@@ -39,7 +39,7 @@ vGP-42X6V1.
 | The transmitter does not even pulse after that | MODEL-TESTED | `test_shutdown` counts the changes of the pin; needs 970-41 |
 | It goes off in a panic and in an emergency restart | MODEL-TESTED | `test_panic`; a CPU that hangs with interrupts off is not covered |
 | `TX_DISABLE` from power-on until the driver loads (about 34 s) | UNKNOWN | power meter from power-on, `gpon-test meter` |
-| **M4, downstream**: the receiver locks and PLOAM messages arrive: `sta1=0x02180000`, ready, no loss, -23.87 dBm, 36 messages in 60 s, 204 in total, none dropped | **VERIFIED-SILICON** | preview 3 on **one** unit: Winbond 128 MiB, EN7571 revision 2, 25 MHz, listening only; [issue #3](https://github.com/realldz/econet-42x6-openwrt/issues/3#issuecomment-8217580370). Other revisions and long runs: UNKNOWN |
+| **M4, downstream**: the receiver locks and PLOAM messages arrive: `sta1=0x02180000`, ready, no loss, -23.87 dBm, 36 messages in 60 s, 204 in total, none dropped | **VERIFIED-SILICON** | preview 3 on **one** unit: Winbond 128 MiB, EN7571 revision 2, 25 MHz, listening only; [issue #3](https://github.com/realldz/econet-42x6-openwrt/issues/3#issuecomment-8217580370). The OLT is a ZTE. Two runs, similar results. Other revisions and long runs: UNKNOWN |
 | That OLT sends Upstream_Overhead and Extended_Burst_Length, three of each every ten seconds | VERIFIED-SILICON | same: `types=0x100002` is a bit for each type, bits 1 and 20 |
 | Quality of the reception, FEC | UNKNOWN | bit errors are only counted in O5; `rx_counters` of the PHY is new in preview 4 |
 | O1 to O5, ranging, password, keys, OMCI channel | MODEL-TESTED | ponsim, QEMU `service` |
@@ -70,6 +70,7 @@ vGP-42X6V1.
 | A session from RAM writes nothing on a unit without UBI in `data` | MODEL-TESTED | QEMU `ram`; every page write is logged by the model |
 | On a unit with OpenWrt's UBI in `data`, only UBI writes, only there | MODEL-TESTED | same; one block in the first run: it was already erased and got its erase counter |
 | `bob`, boot loader and slot A stay as they are over sysupgrade and way back | MODEL-TESTED | QEMU `keep`, `wipe`, `update`, `rollback` |
+| Preview 3 runs from flash, written with its sysupgrade image | VERIFIED-SILICON | reported by the owner of the unit above, [issue #3](https://github.com/realldz/econet-42x6-openwrt/issues/3#issuecomment-8218156587). Upgrade from there to preview 4: MODEL-TESTED, QEMU `update` |
 | Random data and images for other boards are refused | MODEL-TESTED | same, `tools/test_platform_check_image.sh` |
 | A power cut during the first boot leaves a system with LAN | MODEL-TESTED | QEMU `firstboot` |
 | Without a UBI volume in `data` no setting survives a reboot, the system still starts | MODEL-TESTED; the same JFFS2 fault was seen on a GW040-NS | QEMU `noubi` |
@@ -78,7 +79,7 @@ vGP-42X6V1.
 | Behaviour with worn blocks and the vendor's block table on the real chip | UNKNOWN | |
 | Which slot the boot loader takes after a failed boot | UNKNOWN | QEMU loads the kernel itself |
 
-For the last two reasons there is no sysupgrade image in this preview.
+For the last two reasons the sysupgrade image is labelled experimental.
 
 ## Negative controls
 

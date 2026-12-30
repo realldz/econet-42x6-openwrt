@@ -194,7 +194,7 @@ it leaves out serial number, passwords and MAC addresses, but read it through fi
 * **Keep slot A.** The vendor firmware in slot A (`tclinux`) is read-only here and stays bootable.
 * **Back up first.** Copy your whole flash, `bob` above all: it holds the only copy of your serial
   number and laser calibration. Never publish it and never write another unit's.
-* **Installed images.** This preview has no sysupgrade image. If you build one yourself, read
-  [sysupgrade.md](../sysupgrade.md) sections 5 and 7 first. Upgrade and way back were tested in the
-  model only.
+* **Installed images.** The sysupgrade image is experimental. Read [sysupgrade.md](../sysupgrade.md)
+  section 6a first. One owner runs preview 3 from flash; upgrade and way back of this preview were
+  tested in the model only.
 * **Laser off at once.** `/etc/init.d/gpon stop`, or pull the fibre.

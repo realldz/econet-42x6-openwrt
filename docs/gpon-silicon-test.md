@@ -35,6 +35,10 @@ faulty ONU can cut off everyone on the same splitter. Without consent, use an OL
 
 Stage 1 needs the fibre. Take it off for stage 2 and put it back for stage 3.
 
+**Without a power meter** do stages 1, 3, 7 and 8. None of them can send light, and stage 3 answers
+the one question about this board that still has to be answered before anybody sends. Do stage 3 only
+where you can switch the unit off and on. Leave out 4 to 6: they refuse to start without stage 2.
+
 If a stage fails, do not go on to the next. Run stage 8 and send the archive. It leaves out serial
 number, passwords and MAC addresses; read it before you send it anyway.
 
@@ -66,7 +70,7 @@ provider's network. What the two boards share, and where they differ:
 | GEM, T-CONT, QDMA | works | same code | yes, unverified here |
 | Accelerators | off | off | |
 
-With a ZTE OLT nobody has tested either board with this code. The `zte` profile lets the OLT set attributes
+With a ZTE OLT nobody has sent anything from either board with this code; a vGP-42X6V1 receives one. The `zte` profile lets the OLT set attributes
 that the standard only allows at creation and reads one VLAN tagging mode differently. It changes nothing
 in the burst.
 
