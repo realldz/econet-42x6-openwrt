@@ -46,7 +46,7 @@ boot() {
 # not wait for the PHY. So: only with mode 'on', and not again after two starts
 # that did not live long.
 extended_burst() {
-	local want n=0
+	local want start n=0
 
 	[ -w $BURST_PARAM ] || return 0
 	echo 0 > $BURST_PARAM
@@ -54,17 +54,20 @@ extended_burst() {
 	config_get want main extended_burst auto
 	[ "$want" != 0 ] || return 0
 
-	[ -s $BURST ] && read -r n < $BURST
+	[ -s $BURST ] && read -r n start < $BURST
 	case "$n" in ''|*[!0-9]*) n=0 ;; esac
 	if [ "$n" -ge $BURST_MAX ]; then
 		say "extended bursts are off: the last $n starts with them ended within $SETTLE s. To try again: rm $BURST"
 		return 0
 	fi
 	mkdir -p $STATE
-	echo $((n + 1)) > $BURST
+	read -r start _ < /proc/uptime
+	start="$((n + 1)) $start"
+	echo "$start" > $BURST
 	sync
 	echo 1 > $BURST_PARAM
-	( sleep $SETTLE; rm -f $BURST ) < /dev/null > /dev/null 2>&1 &
+	# only its own mark: there may have been another start since
+	( sleep $SETTLE; [ "$(cat $BURST 2>/dev/null)" != "$start" ] || rm -f $BURST ) < /dev/null > /dev/null 2>&1 &
 }
 
 start() {
@@ -102,12 +105,18 @@ start() {
 	return 0
 }
 
-stop() {
-	[ ! -d /sys/module/airoha_xpon ] || rmmod airoha-xpon
+# An orderly end is no hang
+burst_ended() {
+	[ "$(cat $BURST_PARAM 2>/dev/null)" != Y ] || rm -f $BURST
 }
 
-# Nothing to unload here, the driver switches the laser off by itself. But this
-# is an orderly end and no hang.
+stop() {
+	[ -d /sys/module/airoha_xpon ] || return 0
+	rmmod airoha-xpon || return 1
+	burst_ended
+}
+
+# Nothing to unload here, the driver switches the laser off by itself
 shutdown() {
-	[ ! -d /sys/module/airoha_xpon ] || [ "$(cat $BURST_PARAM 2>/dev/null)" != Y ] || rm -f $BURST
+	[ ! -d /sys/module/airoha_xpon ] || burst_ended
 }

@@ -172,10 +172,10 @@ def test_service(b):
         return False
     check("listening never touches the register", burst("listen") == "0" and not tries.exists())
     check("an unknown mode does not either", burst("nonsense") == "0")
-    check("sending uses it", burst("on", "0") == "1" and tries.read_text().strip() == "1")
+    check("sending uses it", burst("on", "0") == "1" and tries.read_text().split()[0] == "1")
     check("  and a start that lives is forgotten", settled())
     tries.write_text("1\n")
-    check("one hang: tried again", burst("on") == "1" and tries.read_text().strip() == "2")
+    check("one hang: tried again", burst("on") == "1" and tries.read_text().split()[0] == "2")
     settled()
     tries.write_text("2\n")
     check("two hangs: left alone", burst("on") == "0" and tries.read_text().strip() == "2")
@@ -184,6 +184,14 @@ def test_service(b):
     param.write_text("Y\n")
     b.run("on", "shutdown")
     check("an orderly reboot is no hang", not tries.exists())
+    tries.write_text("1\n")
+    param.write_text("Y\n")
+    b.run("on", "stop")
+    check("an orderly stop is no hang", not tries.exists(), b.out.stderr)
+    burst("on", "0")
+    tries.write_text("1 later\n")
+    check("an older start leaves the mark of a newer one", not settled())
+    tries.unlink()
     shutil.rmtree(b.root / "sys/module/phy_airoha_xpon")
 
 
