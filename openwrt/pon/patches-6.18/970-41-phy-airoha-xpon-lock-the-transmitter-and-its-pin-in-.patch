@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
  <231934554+gianguyen14@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 17:28:26 +0700
-Subject: [PATCH 41/45] phy: airoha: xpon: lock the transmitter and its pin in
+Subject: [PATCH 41/46] phy: airoha: xpon: lock the transmitter and its pin in
  one step
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -235,6 +235,3 @@ index 53e0d25..a146e58 100644
  	.shutdown = airoha_xpon_phy_shutdown,
  	.driver = {
  		.name = "airoha-xpon-phy",
--- 
-2.47.3
-

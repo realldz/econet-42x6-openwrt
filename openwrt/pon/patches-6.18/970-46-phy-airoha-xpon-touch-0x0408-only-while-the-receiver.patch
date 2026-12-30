@@ -2,8 +2,8 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
  <231934554+gianguyen14@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 17:38:35 +0700
-Subject: [PATCH] phy: airoha: xpon: touch 0x0408 only while the receiver is
- locked
+Subject: [PATCH 46/46] phy: airoha: xpon: touch 0x0408 only while the receiver
+ is locked
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -85,6 +85,3 @@ index 792129a..468ca44 100644
  	 * Report "not supported" instead of touching either FEC status
  	 * register on this SoC. This is reached from the OMCI telemetry path,
  	 * which is why opening the LuCI OMCI page used to hang the board.
--- 
-2.47.3
-

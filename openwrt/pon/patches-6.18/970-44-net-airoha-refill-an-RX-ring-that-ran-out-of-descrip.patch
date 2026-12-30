@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
  <231934554+gianguyen14@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 17:33:31 +0700
-Subject: [PATCH 44/45] net: airoha: refill an RX ring that ran out of
+Subject: [PATCH 44/46] net: airoha: refill an RX ring that ran out of
  descriptors
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -81,6 +81,3 @@ index 1e43aed..ad27d2c 100644
  	}
  
  	for (i = 0; rx_intr_mask && i < qdma->eth->soc->rx_ring; i++) {
--- 
-2.47.3
-

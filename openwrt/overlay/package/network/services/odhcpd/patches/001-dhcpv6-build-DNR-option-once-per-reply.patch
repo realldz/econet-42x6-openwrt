@@ -34,6 +34,3 @@ index f8e421f..d2b9a3b 100644
  			for (size_t j = 0; j < iface->dnr_cnt; j++) {
  				struct dnr_options *dnr = &iface->dnr[j];
  
--- 
-2.47.3
-

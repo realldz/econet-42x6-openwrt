@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
  <231934554+gianguyen14@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 17:33:43 +0700
-Subject: [PATCH 45/45] net: airoha: ring the doorbell without a read, and for
+Subject: [PATCH 45/46] net: airoha: ring the doorbell without a read, and for
  every ring
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -233,6 +233,3 @@ index 974ff17..e2b7ebd 100644
  	u32 flags;
  	int nbq;
  
--- 
-2.47.3
-

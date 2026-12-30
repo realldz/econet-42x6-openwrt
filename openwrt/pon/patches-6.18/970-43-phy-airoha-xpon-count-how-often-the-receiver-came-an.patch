@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 30 Dec 2026 17:28:43 +0700
-Subject: [PATCH 43/45] phy: airoha: xpon: count how often the receiver came
+Subject: [PATCH 43/46] phy: airoha: xpon: count how often the receiver came
  and went
 
 The number of "xPON PHY ready" lines in the log is no such count: the first
@@ -139,6 +139,3 @@ index a146e58..792129a 100644
  	},
  };
  module_platform_driver(airoha_xpon_phy_driver);
--- 
-2.47.3
-

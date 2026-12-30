@@ -2,7 +2,7 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
  <231934554+gianguyen14@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 17:28:26 +0700
-Subject: [PATCH 42/45] net: airoha: gpon: show what the OLT asks of new ONUs
+Subject: [PATCH 42/46] net: airoha: gpon: show what the OLT asks of new ONUs
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -124,6 +124,3 @@ index a8a1788..26e2a04 100644
  	u32			assign_onu_fastpath;
  	/* Cumulative O3/O4 & FIFO diagnostic counters (read-only telemetry). */
  	atomic_t		diag_assign_seen;
--- 
-2.47.3
-
