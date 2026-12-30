@@ -1,35 +1,33 @@
 # tools/twin/check_image.py. MODEL-TESTED, not silicon.
 # Image: openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin
-# SHA256: a50e2ba71d61e6642ab39282743f15a09de58ae3015454fb1374b6120a1842ef
+# SHA256: 1412293a08f8d565e715d741ae75434bbe569dca92eadf10048ff69c3766e7b9
 # Image: openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin
+# SHA256: c2fe54989a599651f16b3137dfffb8d4eb8298c1ccbc94c0c6c6b6e8380df764
+# Upgraded from and rolled back to: research preview 3, sysupgrade image
 # SHA256: 83e26fbba52d981868187d18f97c09126b11faa197141234815856ed7c3a516d
 
-ok   host       12 checks,  79 s
-ok   tv         16 checks,  85 s; policed=0 filtered=0 multicast=200 joins=8 reports=0
-ok   service    37 checks, 112 s; in service after 0.0 s; 11 activations
-ok   limit      19 checks, 125 s; up 7 of 100; down 19 of 100
-ok   settled     4 checks, 186 s
-ok   hang        7 checks, 280 s; driver loaded: yyyny
-ok   stop       13 checks, 176 s
-ok   firstboot  18 checks, 234 s; normal; recovery; recovery
-FAIL jffs2       6 checks, 242 s
-       - boot 1: overlay is None
-ok   nocal       4 checks,  67 s; state 
-ok   listen     20 checks,  78 s; 53 driver lines in the kernel log
-ok   keep       23 checks, 242 s; boot 0: stop stored True; boot 1: stop stored True
-ok   noserial    4 checks,  67 s; state 7
-ok   deadadc     4 checks,  63 s; state 5
-ok   xtal40      4 checks,  64 s
-ok   wipe       23 checks, 252 s; boot 0: stop stored True; boot 1: stop stored True
-ok   backup     15 checks,  96 s; ECC errors {'tclinux_slave': '1', 'rootfs': '1', 'rootfs_data': '1', 'nand-backup': '3'}
-ok   ram        21 checks, 171 s; installed: 1 blocks written, all in data; stock: 0 blocks written
-ok   update     23 checks, 224 s; boot 0: stop stored True; boot 1: stop stored True
-ok   rollback   15 checks, 224 s
-19/20 scenarios ok (MODEL-TESTED)
+ok   host       12 checks,  78 s
+ok   tv         16 checks,  78 s; policed=0 filtered=0 multicast=200 joins=8 reports=0
+ok   service    37 checks, 117 s; in service after 0.3 s; 11 activations
+ok   limit      19 checks, 124 s; up 7 of 100; down 19 of 100
+ok   settled     4 checks, 191 s
+ok   kit        43 checks, 247 s; Ctrl-C: off after 1 s; Ctrl-Z, Ctrl-C: off after 2 s; SIGHUP: off after 14 s; SIGKILL: off after 13 s
+ok   stop       13 checks, 178 s
+ok   firstboot  18 checks, 232 s; normal; recovery; recovery
+ok   hang        7 checks, 268 s; driver loaded: yyyny
+ok   nocal       4 checks,  64 s; state 
+ok   listen     20 checks,  84 s; 53 driver lines in the kernel log
+ok   noserial    4 checks,  63 s; state 7
+ok   deadadc     4 checks,  64 s; state 5
+ok   keep       23 checks, 254 s; boot 0: stop stored True; boot 1: stop stored True
+ok   xtal40      4 checks,  60 s
+ok   noubi      35 checks, 357 s
+ok   wipe       23 checks, 256 s; boot 0: stop stored True; boot 1: stop stored True
+ok   backup     15 checks, 102 s; ECC errors {'tclinux_slave': '1', 'rootfs': '1', 'rootfs_data': '1', 'nand-backup': '3'}
+ok   ram        21 checks, 171 s; installed: 0 blocks written; stock: 0 blocks written
+ok   update     23 checks, 223 s; boot 0: stop stored True; boot 1: stop stored True
+ok   rollback   15 checks, 215 s
+21/21 scenarios ok (MODEL-TESTED)
 
-# "jffs2" expected settings to stay without a UBI volume. They do not: JFFS2 and the ECC of this
-# flash do not go together. The guide was wrong and is corrected. "noubi" takes its place and runs
-# the commands of the guide, on the same image:
-
-ok   noubi      35 checks, 320 s
-1/1 scenarios ok (MODEL-TESTED)
+# On the build before this one "kit" failed: the console of the model kept Ctrl-C for itself. That is
+# corrected, and gpon-test got a guard. The kernel sources are the same in both builds.
