@@ -8,6 +8,7 @@
 | Linux | 6.18.54 |
 | Compiler | OpenWrt GCC 14.4.0, binutils 2.46.1, built by the same tree |
 | Options | `--variant full --with-pon --initramfs --no-feeds` |
+| Packages | the recipes in `openwrt/overlay/package` replace those of the revision above; `scripts/check-security.sh` passed on the manifest |
 
 ## Files of the prerelease
 
@@ -15,18 +16,18 @@
 |---|---|
 | `config` | `925d6bc17b494cc6e4e066abd75e2091147da2f7bfb9df5a3b58d60e91db53aa` |
 | `kernel.config` | `e892856ee01d18a2009064047bc9fb78eeb3cb3e77d2643102f483af1f52c1f4` |
-| `openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin` | `a50e2ba71d61e6642ab39282743f15a09de58ae3015454fb1374b6120a1842ef` |
-| `openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin` | `83e26fbba52d981868187d18f97c09126b11faa197141234815856ed7c3a516d` |
-| `openwrt-airoha-en7523-econet_vgp-42x6v1.manifest` | `1cf68e698ae45635bb69789ab1beec8845aaeeeac46662c1d3e336fc251ac69e` |
+| `openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin` | `1412293a08f8d565e715d741ae75434bbe569dca92eadf10048ff69c3766e7b9` |
+| `openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin` | `c2fe54989a599651f16b3137dfffb8d4eb8298c1ccbc94c0c6c6b6e8380df764` |
+| `openwrt-airoha-en7523-econet_vgp-42x6v1.manifest` | `c9fd75599223f76c2ced39120e9d4ce65a0a3b1f3b928310f96871a486d98e71` |
 | `config.diffconfig` | `c849d0bf304848f2ac209d395f1273e0094b83cc9124caffaecddebfeffa83ba` |
 
 `sources.sha256` in the prerelease lists every patch and file of the kernel target as it was built
-(331 files, sum of the list `14952564506721eb9b8cac7be05787869566ac69e2c5faa51ea4d84a4672d11c`).
+(337 files, sum of the list `0b60fcb5143769740d67efbaa0a06918be889aee824e2d887f6f8bfae9a4095f`).
 
 ## The sysupgrade image
 
-EXPERIMENTAL. Writing, upgrade, downgrade and power cuts are MODEL-TESTED. One owner tested the way back
-to the vendor firmware on a real board, with another image. This image ran on no board. See
+EXPERIMENTAL. Writing, upgrade from preview 3, downgrade and power cuts are MODEL-TESTED. One owner runs
+preview 3 from flash and tested the way back to the vendor firmware. This image ran on no board. See
 `docs/sysupgrade.md`, section 6a.
 
 ## Not published

@@ -1,5 +1,4 @@
-# One fault at a time in the driver; the named test of tools/ponsim must fail ("caught").
-# The last lines: the same tests on the unchanged driver.
+# One fault at a time in the driver or in gpon-test; the named test must fail ("caught").
 
 caught  the driver sends without an opt-in -- xpon.test_listen_only
 caught  listen only is ignored -- xpon.test_listen_only
@@ -7,6 +6,11 @@ caught  missing calibration is ignored at both gates -- xpon.test_uncalibrated
 caught  Disable_Serial_Number is ignored -- xpon.test_emergency_stop
 caught  the stored emergency stop is ignored -- xpon.test_emergency_stop
 caught  Ranging_Time for another ONU is taken -- xpon.test_other_onu
-xpon.test_listen_only: 1 ok, 0 failed, 0 kernel reports, 0 s
-xpon.test_uncalibrated: 1 ok, 0 failed, 0 kernel reports, 1 s
-xpon.test_emergency_stop: 1 ok, 0 failed, 0 kernel reports, 1 s
+caught  no panic notifier -- xpon.test_panic
+caught  the flag is ignored when the pin is set -- xpon.test_shutdown
+caught  off in a panic, but not locked -- xpon.test_panic
+caught  the contents are not kept -- xpon.test_listen_only
+caught  0x0408 is touched without a locked receiver -- xpon.test_extended_bursts
+caught  gpon-test: no guard -- tools/test_gpon_service.py
+caught  gpon-test: the guard does not look at faults -- tools/test_gpon_service.py
+caught  gpon-test: the guard has no time limit -- tools/test_gpon_service.py

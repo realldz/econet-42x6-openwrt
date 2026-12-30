@@ -10,8 +10,8 @@ rc 0  bash tools/test_check_kmods.sh : ok: check_kmods reads .config and the ker
 rc 0  bash tools/test_check_dts_mac.sh : check_dts_mac: every case behaved as documented
 rc 0  bash tools/test_platform_check_image.sh : [PASS] platform_check_image + REQUIRE_IMAGE_METADATA=1 + 4/4 negative controls OK
 rc 0  bash tools/test_build_firmware.sh : ok: set_cfg / set_cfg_off, the option parser and the failure report behave as the gate expects
-rc 0  python3 tools/test_gpon_service.py : ok   a bad argument is refused
-rc 0  python3 tools/check_patches.py (all patches) : ok   146 patch file(s), every hunk header matches its body
+rc 0  python3 tools/test_gpon_service.py : ok   kit: and names nobody
+rc 0  python3 tools/check_patches.py openwrt/dbg/package/kernel/mt76/patches/999-42x6-debug-ring : ok   214 patch file(s), every hunk header matches its body
 
 # tools/test_omci_iphost.py
 ok   the host is there with the MAC address

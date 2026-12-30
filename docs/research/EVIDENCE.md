@@ -96,10 +96,15 @@ A test that cannot fail proves nothing. These had to fail, and did:
 | no PMA setup for this board (`en7523_pma_ncpo=0`) | QEMU `listen`: nothing is received |
 | one page written to slot B | QEMU `ram`: list of written blocks. In the first run the write missed the slot and the control failed; see the log |
 | three laser tests that did not opt in to sending | `en7571.test_link*` failed when listening became the default; they opt in now |
+| `0x1faf0408` is touched before the receiver locks | `xpon.test_extended_bursts` |
+| no panic notifier, or one that does not lock | `xpon.test_panic` |
+| the lock is ignored when the pin is set | `xpon.test_shutdown` |
+| `gpon-test` without its guard, or a guard that does not look at faults or at the time | `tools/test_gpon_service.py` |
 
-Two of these were missed at first. Removing one of the two calibration checks changes nothing, because
+Three of these were missed at first. Removing one of the two calibration checks changes nothing, because
 the other one still refuses; the fault now removes both. For Ranging_Time there was no test;
-`xpon.test_other_onu` was written for it.
+`xpon.test_other_onu` was written for it. Without the look at faults the guard still switched the laser
+off, when the time was over; the test asks for the reason now.
 
 ## Limits of the models
 
