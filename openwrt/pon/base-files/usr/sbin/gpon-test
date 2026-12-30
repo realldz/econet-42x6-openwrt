@@ -25,6 +25,7 @@ PHY=/sys/bus/platform/devices/1faf0000.phy
 PAR=/sys/module/phy_airoha_xpon/parameters/en7523_allow_ext_preamble
 BOARD='econet,vgp-42x6v1'
 LIGHT=				# set while this script has allowed the laser
+LIT=/tmp/gpon-test.light	# there as long as the laser may be on
 bad=0
 
 say() { echo "$*" | tee -a "$LOG"; }
@@ -43,18 +44,53 @@ done_ok() { image > "$DIR/$1.ok"; }
 need() { [ "$(val "$DIR/$1.ok")" = "$(image)" ] || stop "first run: gpon-test $1 (it has to pass on this image)"; }
 num() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
 
-# From here on only listening, whatever happened.
-dark() {
-	[ -n "$LIGHT" ] || return 0
-	LIGHT=
+# Laser off, then listen again. The script and its guard may both want this at the
+# same moment: the one that gets the file does it.
+off() {
+	mv "$LIT" "$LIT.$1" 2>/dev/null || return 1
+	diag > "$DIR/last-light"
 	uci -q revert gpon
 	/etc/init.d/gpon stop > /dev/null 2>&1
-	if [ -d /sys/module/airoha_xpon ]; then
+	[ -d /sys/module/airoha_xpon ] || /etc/init.d/gpon start > /dev/null 2>&1
+	rm -f "$LIT.$1"
+}
+
+# From here on only listening, whatever happened.
+dark() {
+	local i=0
+	[ -n "$LIGHT" ] || return 0
+	trap '' INT TERM HUP		# a second Ctrl-C must not stop this half way
+	LIGHT=
+	off me || while [ -e "$LIT.guard" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+	if [ -d /sys/module/airoha_xpon ] && [ "$(val /sys/module/airoha_xpon/parameters/gpon_listen_only)" != Y ]; then
 		say "FAIL     the driver did not unload. PULL THE FIBRE and switch the unit off"
 		return 1
 	fi
-	/etc/init.d/gpon start > /dev/null 2>&1
 	say "the laser is off again, mode $(uci -q get gpon.main.mode)"
+}
+
+alive() { [ -d /proc/$$ ] && ! grep -q '^State:.Z' /proc/$$/status; }
+
+# Looks every second, whatever the stage is waiting for, and switches the laser off by
+# itself: at a fault, when the time is over, and when the script is gone or was killed.
+guard() {
+	local why="the test ended without cleaning up" t=0
+	trap - EXIT
+	trap '' INT TERM HUP TSTP
+	while alive; do
+		[ -e "$LIT" ] || [ -e "$LIT.me" ] || return 0
+		why=$(unsafe) && break
+		why="still on after $1 s"
+		[ $t -lt "$1" ] || break
+		why="the test ended without cleaning up"
+		sleep 1
+		t=$((t + 1))
+	done
+	alive || [ ! -e "$LIT.me" ] || mv "$LIT.me" "$LIT"
+	off guard || return 0
+	logger -t gpon-test "laser off: $why"
+	say "FAIL     laser off: $why"
+	kill -TERM $$ 2>/dev/null
 }
 
 ask() {
@@ -74,9 +110,13 @@ allow() {
 	ask "Can you pull the fibre within a few seconds? Type: YES" YES || stop "not confirmed, the laser stays off"
 }
 
-# Only in memory: after a reboot the port listens again.
+# Only in memory: after a reboot the port listens again. $1: seconds after which it
+# is switched off in any case.
 light() {
+	rm -f "$LIT" "$LIT".*
+	echo $$ > "$LIT"
 	LIGHT=1
+	guard "$1" < /dev/null &
 	uci set gpon.main.mode=on
 	/etc/init.d/gpon restart > /dev/null 2>&1
 	[ -d /sys/module/airoha_xpon ] || stop "the driver does not load"
@@ -217,6 +257,7 @@ follow() {
 	local end=$1 want=$2 t=0 s last= why
 	while [ $t -lt "$end" ]; do
 		if why=$(unsafe); then
+			dark
 			fail "after $t s: $why"
 			return 2
 		fi
@@ -233,7 +274,7 @@ follow() {
 evidence() { gpon-report 5 > "$DIR/$1.report" 2>/dev/null; }
 
 tx() {
-	local t=${1:-180} r i
+	local t=${1:-180} r i why
 	num "$t" && [ "$t" -ge 10 ] && [ "$t" -le 600 ] || stop "10 to 600 seconds"
 	need rx
 	need meter
@@ -243,7 +284,7 @@ tx() {
 		[ "$(uci -q get gpon.main.extended_burst)" = 0 ] || need register
 	fi
 	allow
-	light
+	light $((t + 60))
 	follow "$t" 5
 	r=$?
 	evidence tx
@@ -251,7 +292,7 @@ tx() {
 	0)	pass "O5 reached"
 		i=0
 		while [ $i -lt 30 ]; do
-			unsafe > /dev/null && { fail "$(unsafe)"; break; }
+			why=$(unsafe) && { dark; fail "$why"; break; }
 			sleep 1
 			i=$((i + 1))
 		done
@@ -273,7 +314,7 @@ service() {
 	need tx
 	say "== service"
 	allow
-	light
+	light 600
 	follow 180 5 || { evidence service; return; }
 	while [ $i -lt 60 ] && [ "$(status mib-objects)" = "$n0" ]; do sleep 1; i=$((i + 1)); done
 	sleep 20
@@ -301,7 +342,7 @@ fibre() {
 	need tx
 	say "== fibre, $n times"
 	allow
-	light
+	light $((n * 300 + 200))
 	follow 180 5 || { evidence fibre; return; }
 	while [ $i -le "$n" ]; do
 		echo "$i of $n: pull the fibre, wait three seconds, put it back"
@@ -338,7 +379,7 @@ export_() {
 	mkdir -p $o
 	# gpon-report masks what it prints; the notes of this script go through the same filter
 	gpon-report 10 > $o/report.txt 2>/dev/null
-	for f in "$DIR"/log "$DIR"/meter "$DIR"/*.report "$DIR"/*.ok; do
+	for f in "$DIR"/log "$DIR"/meter "$DIR"/last-light "$DIR"/*.report "$DIR"/*.ok; do
 		[ ! -f "$f" ] || gpon-report --mask < "$f" > "$o/${f##*/}"
 	done
 	tar -C "${o%/*}" -czf $o.tar.gz "${o##*/}"
@@ -353,6 +394,7 @@ LOG=$DIR/log
 n0=$(status mib-objects)
 trap 'dark' EXIT
 trap 'exit 130' INT TERM HUP
+trap '' TSTP			# Ctrl-Z would leave the laser on with nobody watching
 cmd=${1:-safe}
 [ $# = 0 ] || shift
 case "$cmd" in

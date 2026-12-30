@@ -5,8 +5,9 @@ sees and packs one archive. It is in every image built `--with-pon`.
 
 The laser stays off unless you run one of the three stages marked below, and each of them asks
 you every time. They refuse to start before the stages in front of them have passed **on the same
-image**. When one ends, by itself, with Ctrl-C or because the connection is lost, the port listens
-again. After a reboot it listens too: `mode on` is only set in memory.
+image**. While the laser may be on, a second process looks at the front end every second. It switches
+the laser off at a fault, when the time is over, and when the script is killed or loses its
+connection. Then the port listens again. After a reboot it listens too: `mode on` is only set in memory.
 
 **On a provider's network the three laser stages need the written consent of the operator.** A
 faulty ONU can cut off everyone on the same splitter. Without consent, use an OLT of your own.

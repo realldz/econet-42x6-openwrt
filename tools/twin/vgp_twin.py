@@ -252,7 +252,7 @@ class Vm:
         self.olt = Olt(p("pon"), p("wan"), ac) if olt else None
         cmd = [qemu, "-M", f"en7523-gw040ns,board-profile={profile},pdidr=2,hir=12,nand-image={d}/nand,cow-file={d}/cow,bob-file={p('chip')}",
                "-m", "512", "-smp", "2", "-nographic", "-no-reboot", "-kernel", src + "/Image", "-dtb", src + "/board.dtb",
-               "-serial", "stdio", "-monitor", "none"]
+               "-chardev", "stdio,id=con,signal=off", "-serial", "chardev:con", "-monitor", "none"]   # Ctrl-C is for the guest
         for x in list(props) + [f"xtal-mhz={xtal}"]: cmd += ["-global", "en7523-xpon." + x]
         for x in chip: cmd += ["-global", "en7523-i2c." + x]
         if olt:

@@ -139,7 +139,16 @@ def kit(c):
         r = run("register", 60, "YES"); c.ok("can be read" in r, "register: " + r[-300:]); c.ok(not o.ploamu, "something was sent before tx")
         r = run("tx 60", 20, "no"); c.ok("not confirmed" in r and not o.ploamu, "sent without a yes"); v.sh("")
         r = run("tx 60", 130, *YES); c.need("O5 reached" in r and "FAIL" not in r, "tx: " + r[-700:]); c.ok(o.ploamu, "nothing was sent: this proves nothing"); dark("tx")
-        r = run("tx 600", 1, *YES); time.sleep(6); os.write(v.m, b"\x03"); time.sleep(8); dark("Ctrl-C")
+        # every way a session can end with the laser on; the kill comes from outside, as from sshd or the OOM killer
+        for how, sig in (("Ctrl-C", b"\x03"), ("Ctrl-Z, Ctrl-C", b"\x1a\x03"), ("SIGHUP", "HUP"), ("SIGKILL", "KILL")):
+            n = o.activations; key = isinstance(sig, bytes)
+            if not key: v.sh(f"(sleep 14; kill -{sig} $(pgrep -f 'gpon-test tx' | head -n 1)) &", 5)
+            v.sh("gpon-test " + "\n".join(("tx 600", *YES)), 0.5)
+            c.need(o.wait(lambda o: o.activations > n and o.state == "oper", 40), f"{how}: never sent, this proves nothing"); t = time.time()
+            if key:
+                for k in sig: os.write(v.m, bytes((k,))); time.sleep(1)
+            c.ok(o.wait(lambda o: o.state != "oper", 25), f"{how}: still registered"); c.note(f"{how}: off after {time.time() - t:.0f} s"); time.sleep(6)
+            r = v.sh(""); c.ok("held for 30 s" not in r, f"{how}: it went on to the end"); dark(how)
         r = v.sh("gpon-test reboot; gpon-test export", 60); c.ok("gpon-test-result.tar.gz" in r, "export: " + r[-300:])
         r = v.sh("tar -xzOf /tmp/gpon-test-result.tar.gz", 30); c.ok("O5 reached" in r and "== S4" in r, "the archive is not complete")
         c.ok(not re.search(r"SIMX00C0FFEE|c0ffee|53494d58|02:00:00:42", r, re.I), "the archive names the unit"); c.healthy(v)

@@ -67,6 +67,7 @@ class Board:
         for f in ("etc/init.d/gpon", "etc/hotplug.d/platform/10-gpon", "usr/sbin/gpon-report", "usr/sbin/gpon-test"):
             text = (FILES / f).read_text()
             text = re.sub(r'(^|[\t ="(\[])/(etc|sys|proc|tmp)/', rf"\1{root}/\2/", text, flags=re.M)
+            text = text.replace(f"{root}/proc/$$", "/proc/$$")        # its own processes are real
             (root / pathlib.Path(f).name).write_text(text)
         for name, body in STUBS.items():
             p = root / "bin" / name
@@ -327,7 +328,7 @@ exec /bin/sleep 0.01""")
         for s in done:
             (root / f"etc/gpon/test/{s}.ok").write_text(b.sh(["-c", "echo \"r1, Linux $(uname -r) $(uname -v)\""]).stdout)
 
-    def kit(*args, say="", tty=True, kill=None):
+    def kit(*args, say="", tty=True, kill=None, wake=None):
         import pty
         import signal
         import time
@@ -340,6 +341,14 @@ exec /bin/sleep 0.01""")
         if kill:
             time.sleep(1)
             os.kill(p.pid, getattr(signal, kill))
+        if kill == "SIGKILL":
+            p.wait()        # or it stays a zombie
+        for _ in range(600 if wake else 0):
+            if wake():
+                break
+            time.sleep(0.05)
+        if wake:
+            os.kill(p.pid, signal.SIGCONT)
         out = p.communicate(timeout=60)[0]
         if tty:
             os.close(a)
@@ -402,11 +411,27 @@ exec /bin/sleep 0.01""")
         fresh()
         (root / "tick").write_text(f"[ ! -e {root}/staged ] || sed -i 's/^alarm.*/alarm:       0x{1 << bits:04x}/' {alarm}\n")
         rc, out = kit("tx", "600", say=YES)
-        check(f"kit: {what} ends it at once", rc == 1 and went_on() and is_dark() and what in out and "no O5" not in out, out)
+        check(f"kit: {what} ends it at once", rc in (1, 130) and went_on() and is_dark() and what in out and "no O5" not in out, out)
     fresh()
     (root / "on").write_text(f"rm {alarm}\n")
     rc, out = kit("tx", "600", say=YES)
-    check("kit: a silent front end ends it at once", rc == 1 and is_dark() and "does not answer" in out, out)
+    check("kit: a silent front end ends it at once", rc in (1, 130) and is_dark() and "does not answer" in out, out)
+    # the laser goes off first, then the report is written
+    fresh()
+    (root / "tick").write_text(f"[ ! -e {root}/staged ] || sed -i 's/^alarm.*/alarm:       0x0400/' {alarm}\n")
+    stub("gpon-report", f"[ ! -e {root}/staged ] || echo LIT >> {calls}; echo report")
+    rc, out = kit("tx", "600", say=YES)
+    check("kit: no light while the report of a fault is written", rc in (1, 130) and is_dark() and "LIT" not in calls.read_text(), calls.read_text())
+    check("kit: and the state at that moment is kept", "0x0400" in (root / "etc/gpon/test/last-light").read_text())
+    # the script hangs somewhere: its guard sees the fault, the end of the time, a kill
+    for what, tick in (("fault", f"[ ! -e {root}/staged ] || sed -i 's/^alarm.*/alarm:       0x0400/' {alarm}"), ("end of the time", "")):
+        fresh()
+        (root / "on").write_text(f"kill -STOP $(cat {root}/tmp/gpon-test.light)\n{tick}\n")
+        rc, out = kit("tx", "10", say=YES, wake=lambda: "start listen" in calls.read_text())
+        check(f"kit: {what} while the script hangs", went_on() and is_dark() and "laser off" in out, f"{rc} {out} {calls.read_text()}")
+    fresh()
+    rc, out = kit("tx", "600", say=YES, kill="SIGKILL")
+    check("kit: SIGKILL leaves it dark too", rc == -9 and went_on() and is_dark(), f"{rc} {out} {calls.read_text()}")
     for sig in ("SIGTERM", "SIGHUP", "SIGINT"):
         fresh()
         rc, out = kit("tx", "600", say=YES, kill=sig)
