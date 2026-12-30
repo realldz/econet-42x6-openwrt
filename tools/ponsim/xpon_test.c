@@ -2,6 +2,7 @@
 /* Life of the GPON drivers on simulated hardware */
 
 #include <kunit/test.h>
+#include <linux/platform_device.h>
 #include <linux/console.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -455,9 +456,11 @@ static void test_emergency_stop(struct kunit *test)
 static void test_listen_only(struct kunit *test)
 {
 	char *buf = (char *)kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+	char *said = (char *)kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	unsigned int messages, dropped, types;
 
 	KUNIT_ASSERT_NOT_NULL(test, buf);
+	KUNIT_ASSERT_NOT_NULL(test, said);
 	KUNIT_EXPECT_TRUE(test, listen_default);
 	*ponsim_param_listen = listen_default;
 	start(test);
@@ -465,6 +468,7 @@ static void test_listen_only(struct kunit *test)
 	olt_disable_sn(PLOAM_DISABLE_PARTICIPATE_ALL, false);
 	sim_sleep(5000);
 	show(ponsim_attr_ploam_rx, buf);
+	show(ponsim_attr_discovery, said);
 	*ponsim_param_listen = false;
 	KUNIT_EXPECT_EQ(test, mac_state(), 7);
 	KUNIT_EXPECT_EQ(test, sim.tx_changes, 0);
@@ -477,6 +481,53 @@ static void test_listen_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, types, BIT(PLOAM_DOWN_UPSTREAM_OVERHEAD) |
 				     BIT(PLOAM_DOWN_DISABLE_SN) |
 				     BIT(PLOAM_DOWN_EXTENDED_BURST_LEN));
+	/* It does not act on them, but tells what they said. */
+	kunit_info(test, "%s", said);
+	KUNIT_ASSERT_EQ(test, sscanf(said, "type=0x01 count=%u", &messages), 1);
+	KUNIT_EXPECT_GT(test, messages, 10);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(said, "type=0x14 count="));
+	KUNIT_EXPECT_NULL(test, strstr(said, "count=0 "));
+}
+
+/*
+ * An OLT that asks for extended bursts and does not hear others. Without the
+ * register the ONU stays in O3, as a GW040-NS did on hardware; with it O5. The
+ * register answers only while the receiver is locked: an access too early counts
+ * as a stall, and those fail every test.
+ */
+static void test_extended_bursts(struct kunit *test)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		*ponsim_param_ext = i;
+		ponsim_reset();
+		sim.ext_works = true;
+		sim.olt.needs_ext = true;
+		start(test);
+		if (i) {
+			wait_service(test, 6000);
+			sim.light = SIM_DARK;
+			sim_sleep(3000);
+			sim.light = SIM_LIGHT;
+			wait_service(test, 20000);
+			KUNIT_EXPECT_EQ(test, sim.olt.sn_missed, 0);
+			KUNIT_EXPECT_NE(test, sim.phy[0x0408 / 4] & 0xffff, 0);
+		} else {
+			sim_sleep(8000);
+			KUNIT_EXPECT_EQ(test, mac_state(), 3);
+			KUNIT_EXPECT_GT(test, sim.olt.sn_missed, 2);
+		}
+		KUNIT_EXPECT_EQ(test, sim.stalls, 0);
+		stop();
+	}
+	*ponsim_param_ext = false;
+	/* listening does not need it and does not write it */
+	*ponsim_param_listen = true;
+	start(test);
+	sim_sleep(3000);
+	KUNIT_EXPECT_EQ(test, sim.phy[0x0408 / 4], 0);
+	*ponsim_param_listen = false;
 }
 
 static void test_deactivate(struct kunit *test)
@@ -849,7 +900,7 @@ static void test_restart(struct kunit *test)
  */
 static void test_shutdown(struct kunit *test)
 {
-	unsigned int ms, on = 0;
+	unsigned int ms, on = 0, changes;
 	int i;
 
 	for (i = 0; i < 24; i++) {
@@ -857,6 +908,7 @@ static void test_shutdown(struct kunit *test)
 		sim_sleep(i & 1 ? get_random_u32_below(1500) : 4000);
 		xpon_dev->bus->shutdown(xpon_dev);
 		KUNIT_EXPECT_TRUE(test, sim.tx_disable);
+		changes = sim.tx_changes;
 		sim.light = i % 3 ? SIM_LIGHT : SIM_DARK;
 		for (ms = 0; ms < 8000; ms++) {
 			if (ms == 2000)
@@ -867,10 +919,34 @@ static void test_shutdown(struct kunit *test)
 			on += !sim.tx_disable;
 		}
 		KUNIT_ASSERT_EQ_MSG(test, on, 0, "sends after shutdown, round %d", i);
+		KUNIT_ASSERT_EQ_MSG(test, sim.tx_changes, changes,
+				    "a pulse after shutdown, round %d", i);
 		stop();
 	}
 	start(test);
 	wait_service(test, 6000);
+}
+
+/* A panic and an emergency restart do not call .shutdown. */
+static void test_panic(struct kunit *test)
+{
+	unsigned int changes;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		start(test);
+		wait_service(test, 6000);
+		KUNIT_ASSERT_FALSE(test, sim.tx_disable);
+		ponsim_last_off(to_platform_device(phy_dev), i);
+		KUNIT_EXPECT_TRUE(test, sim.tx_disable);
+		changes = sim.tx_changes;
+		sim.light = SIM_DARK;
+		sim_sleep(3000);
+		sim.light = SIM_LIGHT;
+		sim_sleep(8000);
+		KUNIT_EXPECT_EQ(test, sim.tx_changes, changes);
+		stop();
+	}
 }
 
 /* Everything at once, for a while; it has to come back in the end. */
@@ -964,6 +1040,7 @@ static struct kunit_case cases[] = {
 	KUNIT_CASE(test_receiver_stuck),
 	KUNIT_CASE_SLOW(test_emergency_stop),
 	KUNIT_CASE_SLOW(test_listen_only),
+	KUNIT_CASE_SLOW(test_extended_bursts),
 	KUNIT_CASE(test_deactivate),
 	KUNIT_CASE(test_rogue),
 	KUNIT_CASE(test_phy_irq_storm),
@@ -979,6 +1056,7 @@ static struct kunit_case cases[] = {
 	KUNIT_CASE(test_oscillators),
 	KUNIT_CASE(test_restart),
 	KUNIT_CASE_SLOW(test_shutdown),
+	KUNIT_CASE_SLOW(test_panic),
 	KUNIT_CASE_SLOW(test_chaos),
 	{}
 };

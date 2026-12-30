@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 30 Dec 2026 17:28:43 +0700
+Subject: [PATCH 43/45] phy: airoha: xpon: count how often the receiver came
+ and went
+
+The number of "xPON PHY ready" lines in the log is no such count: the first
+one matches twice, and the log forgets. Show the counters and the time since
+the last change.
+
+Frames and FEC counters were only read for OMCI. Show them too, for root and
+on request: how good the reception is can be told before the first burst.
+
+Signed-off-by: x <x@x>
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 63 ++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index a146e58..792129a 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -242,6 +242,7 @@ enum {
+ 
+ struct airoha_xpon_phy {
+ 	struct device *dev;
++	struct phy *phy;
+ 	const struct airoha_xpon_phy_soc_data *soc;
+ 	void __iomem *base;
+ 	struct regmap *scu;
+@@ -266,6 +267,11 @@ struct airoha_xpon_phy {
+ 	unsigned long next_recovery;
+ 	u32 last_sta1;
+ 	unsigned int sta1_changes;	/* since the last report */
++	/* since the driver was loaded */
++	unsigned int ready_count;
++	unsigned int lost_count;
++	unsigned int restart_count;
++	unsigned long changed_at;
+ 	unsigned long last_report;
+ 	bool ready_dumped;
+ 
+@@ -2096,6 +2102,8 @@ static void airoha_xpon_phy_complete_ready_locked(struct airoha_xpon_phy *priv)
+ {
+ 	priv->was_ready = true;
+ 	priv->recovery_failures = 0;
++	priv->ready_count++;
++	priv->changed_at = jiffies;
+ 
+ 	if (priv->pma_ncpo) {
+ 		airoha_en7523_xpon_phy_settle_tdc(priv);
+@@ -2155,6 +2163,7 @@ static void airoha_xpon_phy_recover_locked(struct airoha_xpon_phy *priv)
+ 			       XPON_PHYSET3_COUNTER_RST);
+ 	mdelay(1);
+ 	airoha_xpon_phy_write(priv, XPON_PHYSET3, val);
++	priv->restart_count++;
+ 	dev_dbg(priv->dev, "reset RX PLL while LOS=0 and PHY_READY=0\n");
+ 
+ 	/* The band may be wrong: search it again. */
+@@ -2210,6 +2219,8 @@ static void airoha_xpon_phy_ready_work(struct work_struct *work)
+ 		if (was_reported) {
+ 			WRITE_ONCE(priv->ready_reported, false);
+ 			changed = true;
++			priv->lost_count++;
++			priv->changed_at = jiffies;
+ 			priv->next_recovery = jiffies +
+ 				msecs_to_jiffies(XPON_LOST_RECOVERY_MS);
+ 			dev_info_ratelimited(priv->dev,
+@@ -2498,6 +2509,7 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 				     "failed to create xPON PHY\n");
+ 
+ 	phy_set_drvdata(phy, priv);
++	priv->phy = phy;
+ 	platform_set_drvdata(pdev, priv);
+ 
+ 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+@@ -2606,6 +2618,56 @@ static void airoha_xpon_phy_remove(struct platform_device *pdev)
+ 	airoha_xpon_phy_shutdown(pdev);
+ }
+ 
++static ssize_t rx_link_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct airoha_xpon_phy *priv = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&priv->lifecycle_lock);
++	ret = sysfs_emit(buf,
++			 "ready=%u ready_count=%u lost_count=%u restarts=%u seconds=%u\n",
++			 priv->ready_reported, priv->ready_count,
++			 priv->lost_count, priv->restart_count,
++			 priv->changed_at ?
++			 jiffies_to_msecs(jiffies - priv->changed_at) / 1000 : 0);
++	mutex_unlock(&priv->lifecycle_lock);
++	return ret;
++}
++static DEVICE_ATTR_RO(rx_link);
++
++/*
++ * Frames and corrected errors, also without a registration. Not world readable
++ * and not part of a report: the registers follow the vendor firmware, and next
++ * to them are some that hang an EN7523.
++ */
++static ssize_t rx_counters_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct airoha_xpon_phy *priv = dev_get_drvdata(dev);
++	struct airoha_xpon_phy_gpon_counters c = {};
++	int ret;
++
++	mutex_lock(&priv->lifecycle_lock);
++	ret = airoha_xpon_phy_get_gpon_counters(priv->phy, &c);
++	mutex_unlock(&priv->lifecycle_lock);
++	if (ret)
++		return ret;
++	return sysfs_emit(buf,
++			  "frames=%llu lof=%u fec_codewords=%u fec_corrected_bytes=%u fec_corrected=%u fec_uncorrectable=%u fec_seconds=%u\n",
++			  c.frames, c.lof, c.fec_codewords,
++			  c.fec_corrected_bytes, c.fec_corrected_codewords,
++			  c.fec_uncorrectable_codewords, c.fec_seconds);
++}
++static DEVICE_ATTR_ADMIN_RO(rx_counters);
++
++static struct attribute *airoha_xpon_phy_attrs[] = {
++	&dev_attr_rx_link.attr,
++	&dev_attr_rx_counters.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(airoha_xpon_phy);
++
+ static struct platform_driver airoha_xpon_phy_driver = {
+ 	.probe = airoha_xpon_phy_probe,
+ 	.remove = airoha_xpon_phy_remove,
+@@ -2613,6 +2675,7 @@ static struct platform_driver airoha_xpon_phy_driver = {
+ 	.driver = {
+ 		.name = "airoha-xpon-phy",
+ 		.of_match_table = airoha_xpon_phy_of_match,
++		.dev_groups = airoha_xpon_phy_groups,
+ 	},
+ };
+ module_platform_driver(airoha_xpon_phy_driver);
+-- 
+2.47.3
+

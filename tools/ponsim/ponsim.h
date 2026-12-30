@@ -82,6 +82,8 @@ struct olt {
 
 	/* what happened */
 	unsigned int sn_seen;
+	unsigned int sn_missed;
+	bool needs_ext;		/* does not hear a burst without extension */
 	unsigned int activations;
 	unsigned int deactivations;
 	unsigned int losses;
@@ -173,6 +175,7 @@ struct ponsim {
 	bool fe_ready, fe_calibrated, fe_fault, fe_unreadable, fe_tx;
 	unsigned int fe_rearms;
 	bool fe_service;
+	bool ext_works;		/* 0x0408 answers while the PHY is locked */
 
 	/* Ethernet side */
 	struct net_device *netdev;
@@ -221,10 +224,14 @@ extern const struct device_attribute *const ponsim_attr_emergency;
 extern const struct device_attribute *const ponsim_attr_bip;
 extern const struct device_attribute *const ponsim_attr_drops;
 extern const struct device_attribute *const ponsim_attr_ploam_rx;
+extern const struct device_attribute *const ponsim_attr_discovery;
+extern const struct device_attribute *const ponsim_attr_rx_link;
+void ponsim_last_off(struct platform_device *pdev, bool panic);
 extern bool *const ponsim_param_emergency, *const ponsim_param_listen;
 extern bool *const ponsim_param_vendor_overhead;
 extern bool *const ponsim_param_uncalibrated;
 extern int *const ponsim_param_ncpo;
 extern uint *const ponsim_param_rogue_ns;
+extern bool *const ponsim_param_ext;
 
 #endif

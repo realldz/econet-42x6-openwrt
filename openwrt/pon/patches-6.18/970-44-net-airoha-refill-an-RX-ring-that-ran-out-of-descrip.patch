@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:33:31 +0700
+Subject: [PATCH 44/45] net: airoha: refill an RX ring that ran out of
+ descriptors
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+RX_NO_CPU_DSCP was enabled and acknowledged but not handled. An empty ring gets
+no RX_DONE any more, so NAPI never ran again and the ring stayed dead. OMCI
+arrives through one of these rings.
+
+Based on the upstream change by Vitaliy Sochnev
+Link: https://lists.infradead.org/pipermail/linux-mediatek/2026-August/112439.html
+
+Also poll again when no buffer could be allocated for an empty ring, since no
+interrupt can follow then.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 1e43aed..ad27d2c 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2111,18 +2111,26 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
++	/* No memory for new buffers, and the hw stops at the last one: no
++	 * interrupt can follow, so try again.
++	 */
++	if (unlikely(q->queued <= 1))
++		return budget;
++
+ 	if (done < budget && napi_complete(napi)) {
+ 		struct airoha_qdma *qdma = q->qdma;
+ 		int i, qid = q - &qdma->q_rx[0];
+ 		int intr_reg = qid < RX_DONE_HIGH_OFFSET ? QDMA_INT_REG_IDX1
+ 							 : QDMA_INT_REG_IDX2;
++		u32 mask = BIT(qid % RX_DONE_HIGH_OFFSET);
+ 
++		mask |= mask << RX_NO_CPU_DSCP_LOW_OFFSET;
+ 		for (i = 0; i < qdma->eth->soc->irq_banks; i++) {
+ 			if (!(BIT(qid) & RX_IRQ_BANK_PIN_MASK(i)))
+ 				continue;
+ 
+ 			airoha_qdma_irq_enable(&qdma->irq_banks[i], intr_reg,
+-					       BIT(qid % RX_DONE_HIGH_OFFSET));
++					       mask);
+ 		}
+ 	}
+ 
+@@ -2967,16 +2975,21 @@ static irqreturn_t airoha_irq_handler(int irq, void *dev_instance)
+ 	if (!test_bit(DEV_STATE_INITIALIZED, &qdma->eth->state))
+ 		return IRQ_NONE;
+ 
+-	rx_intr1 = intr[1] & RX_DONE_LOW_INT_MASK;
++	/* A ring without free descriptors gets no more RX_DONE: NAPI has to
++	 * refill it on RX_NO_CPU_DSCP.
++	 */
++	rx_intr1 = intr[1] & (RX_DONE_LOW_INT_MASK | RX_NO_CPU_DSCP_LOW_INT_MASK);
+ 	if (rx_intr1) {
+ 		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX1, rx_intr1);
+-		rx_intr_mask |= rx_intr1;
++		rx_intr_mask |= (rx_intr1 | rx_intr1 >> RX_NO_CPU_DSCP_LOW_OFFSET) &
++				RX_DONE_LOW_INT_MASK;
+ 	}
+ 
+-	rx_intr2 = intr[2] & RX_DONE_HIGH_INT_MASK;
++	rx_intr2 = intr[2] & (RX_DONE_HIGH_INT_MASK | RX_NO_CPU_DSCP_HIGH_INT_MASK);
+ 	if (rx_intr2) {
+ 		airoha_qdma_irq_disable(irq_bank, QDMA_INT_REG_IDX2, rx_intr2);
+-		rx_intr_mask |= (rx_intr2 << 16);
++		rx_intr_mask |= rx_intr2 << 16 |
++				(rx_intr2 & RX_NO_CPU_DSCP_HIGH_INT_MASK);
+ 	}
+ 
+ 	for (i = 0; rx_intr_mask && i < qdma->eth->soc->rx_ring; i++) {
+-- 
+2.47.3
+

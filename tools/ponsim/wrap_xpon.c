@@ -7,6 +7,8 @@ const struct device_attribute *const ponsim_attr_emergency =
 	&dev_attr_gpon_emergency_stop;
 const struct device_attribute *const ponsim_attr_ploam_rx =
 	&dev_attr_gpon_ploam_rx;
+const struct device_attribute *const ponsim_attr_discovery =
+	&dev_attr_gpon_discovery;
 const struct device_attribute *const ponsim_attr_bip = &dev_attr_gpon_bip;
 const struct device_attribute *const ponsim_attr_drops =
 	&dev_attr_gpon_omci_drops;

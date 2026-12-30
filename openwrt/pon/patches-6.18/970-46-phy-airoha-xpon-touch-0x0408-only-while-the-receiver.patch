@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:38:35 +0700
+Subject: [PATCH] phy: airoha: xpon: touch 0x0408 only while the receiver is
+ locked
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The comment called the register absent on EN7523. A GW040-NS uses it, and does
+not reach O5 without: it wrote it after PHY_READY. With the parameter set, this
+driver read it as soon as the PHY was set up, and wrote it after the light was
+gone. Whether that is what hung a vGP-42X6V1 is not known. Wait for PHY_READY.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 35 ++++++++++++++++------------
+ 1 file changed, 20 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 792129a..468ca44 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -324,17 +324,13 @@ static void airoha_xpon_phy_rmw(struct airoha_xpon_phy *priv, u32 reg,
+ }
+ 
+ /*
+- * On EN7523 the address 0x1faf0408 (XPON_GPON_EXT_PREAMBLE) is not decoded by the
+- * bus: any access, read or write, stalls it with no timeout and takes the whole
+- * SoC down (loss of console and network). This SoC does not implement the legacy
+- * GPON register group; its PON is driven through the PMA/PCS block instead. Keep
+- * the shared PHY driver usable on EN7523 by never touching that address.
+- */
+-/*
+- * Safe runtime opt-in for EN7523 XPON_GPON_EXT_PREAMBLE (0x1faf0408).
+- * Default false (0) keeps boot behaviour 100% identical to v1.0.11 (0x0408 is
+- * never touched during boot or probe). Permissions are root-only (0600) and
+- * no persistent override is installed, so a power cycle always resets it to 0.
++ * On EN7523 an access to 0x1faf0408 (XPON_GPON_EXT_PREAMBLE) at the wrong moment
++ * stalls the bus with no timeout and takes the whole SoC down. The register does
++ * exist: a GW040-NS that wrote it after PHY_READY, with FW_READY set and the
++ * lanes switched to GPON, went on, and only then registered with an OLT that
++ * sends Extended_Burst_Length. Other boards have not shown this yet, so nothing
++ * touches it unless this parameter is set, and then only while the receiver is
++ * locked. A power cycle clears the parameter.
+  */
+ static bool en7523_allow_ext_preamble;
+ module_param(en7523_allow_ext_preamble, bool, 0600);
+@@ -362,6 +358,7 @@ module_param(en7523_rogue_ns, uint, 0400);
+ MODULE_PARM_DESC(en7523_rogue_ns,
+ 		 "EN7523: switch the transmitter off when it emits for longer than this outside a burst, in ns (default 0: off, at most 262140)");
+ 
++static bool airoha_xpon_phy_ready(struct airoha_xpon_phy *priv);
+ static bool airoha_xpon_phy_fw_ready(struct airoha_xpon_phy *priv);
+ 
+ struct airoha_xpon_phy_scu_diag {
+@@ -428,6 +425,15 @@ static bool airoha_xpon_phy_ext_preamble_allowed_locked(
+ 		return false;
+ 	}
+ 
++	/*
++	 * Every access that is known to have gone well came after PHY_READY. The
++	 * OLT repeats Extended_Burst_Length, so nothing is lost by waiting.
++	 */
++	if (!airoha_xpon_phy_ready(priv)) {
++		*reason = "receiver-not-locked";
++		return false;
++	}
++
+ 	if (!d.scu_valid) {
+ 		*reason = "scu-read-failed";
+ 		return false;
+@@ -867,10 +873,9 @@ int airoha_xpon_phy_get_gpon_fec_status(struct phy *phy,
+ 		return ret;
+ 
+ 	/*
+-	 * EN7523 does not decode the legacy GPON register group. The TX FEC
+-	 * status register (0x040c) sits in the same 0x040x block as the fatal
+-	 * XPON_GPON_EXT_PREAMBLE (0x0408): an access there stalls the bus with
+-	 * no timeout and takes the whole SoC down (loss of console and LAN).
++	 * The TX FEC status register (0x040c) sits next to
++	 * XPON_GPON_EXT_PREAMBLE (0x0408). On EN7523 an access there has stalled
++	 * the bus with no timeout (loss of console and LAN).
+ 	 * Report "not supported" instead of touching either FEC status
+ 	 * register on this SoC. This is reached from the OMCI telemetry path,
+ 	 * which is why opening the LuCI OMCI page used to hang the board.
+-- 
+2.47.3
+

@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:33:43 +0700
+Subject: [PATCH 45/45] net: airoha: ring the doorbell without a read, and for
+ every ring
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The doorbell was a read-modify-write per packet. The other bits of the register
+do not change: read them once when the ring is set up. Keep the index of the
+next descriptor in the ring instead of asking the free list for it.
+
+It could also get lost. With xmit_more the doorbell is left to the last packet
+of a burst. If that one is dropped, or goes to another QDMA ring, which GPON
+services do, the packets before it stayed in the ring until some later packet.
+Keep track of the rings that still need one. OAM frames come without the lock
+of the TX queue and leave that alone; their doorbell is their own.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c | 82 ++++++++++++++++++++----
+ drivers/net/ethernet/airoha/airoha_eth.h |  7 ++
+ 2 files changed, 76 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index ad27d2c..3ef3c91 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1600,9 +1600,9 @@ static int airoha_qdma_fill_rx_queue(struct airoha_queue *q)
+ 	if (nframes) {
+ 		/* Publish descriptor contents before handing ownership to DMA. */
+ 		dma_wmb();
+-		airoha_qdma_rmw(qdma, REG_RX_CPU_IDX(qid),
+-				RX_RING_CPU_IDX_MASK,
+-				FIELD_PREP(RX_RING_CPU_IDX_MASK, q->head));
++		airoha_qdma_wr(qdma, REG_RX_CPU_IDX(qid),
++			       q->idx_rsv |
++			       FIELD_PREP(RX_RING_CPU_IDX_MASK, q->head));
+ 	}
+ 
+ 	return nframes;
+@@ -2203,6 +2203,8 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
+ 		airoha_qdma_set(qdma, REG_RX_SCATTER_CFG(qid),
+ 				RX_RING_SG_EN_MASK);
+ 
++	q->idx_rsv = airoha_qdma_rr(qdma, REG_RX_CPU_IDX(qid)) &
++		     ~RX_RING_CPU_IDX_MASK;
+ 	airoha_qdma_fill_rx_queue(q);
+ 
+ 	return 0;
+@@ -2594,8 +2596,8 @@ static int airoha_qdma_init_tx_queue(struct airoha_queue *q,
+ 			TX_RING_IRQ_BLOCKING_TX_DROP_EN_MASK);
+ 
+ 	airoha_qdma_wr(qdma, REG_TX_RING_BASE(qid), dma_addr);
+-	airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid), TX_RING_CPU_IDX_MASK,
+-			FIELD_PREP(TX_RING_CPU_IDX_MASK, 0));
++	q->idx_rsv = airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
++				     TX_RING_CPU_IDX_MASK, 0);
+ 	airoha_qdma_rmw(qdma, REG_TX_DMA_IDX(qid), TX_RING_DMA_IDX_MASK,
+ 			FIELD_PREP(TX_RING_DMA_IDX_MASK, 0));
+ 
+@@ -2689,6 +2691,7 @@ static void airoha_qdma_cleanup_tx_queue(struct airoha_queue *q)
+ 				     list);
+ 		index = e - q->entry;
+ 	}
++	q->tx_next = index;
+ 	/* Set TX_DMA_IDX to TX_CPU_IDX to notify the hw the QDMA TX ring is
+ 	 * empty.
+ 	 */
+@@ -3642,6 +3645,8 @@ static int airoha_dev_stop(struct net_device *netdev)
+ 	xpon_control = READ_ONCE(dev->xpon_control_started);
+ 	if (!xpon_control)
+ 		airoha_set_vip_for_gdm_port(dev, false);
++	/* the stack has stopped all TX queues: nobody sets a bit any more */
++	memset(dev->tx_kick, 0, netdev->num_tx_queues * sizeof(*dev->tx_kick));
+ 	for (i = 0; i < netdev->num_tx_queues; i++)
+ 		netdev_tx_reset_subqueue(netdev, i);
+ 
+@@ -4518,6 +4523,39 @@ void airoha_eth_xpon_flush_services(struct net_device *netdev)
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_xpon_flush_services);
+ 
++/* Tell the hw about all descriptors queued so far. */
++static void airoha_qdma_tx_doorbell(struct airoha_queue *q)
++{
++	int qid = q - &q->qdma->q_tx[0];
++
++	lockdep_assert_held(&q->lock);
++	/* Ensure descriptor writes are visible before ringing doorbell. */
++	dma_wmb();
++	airoha_qdma_wr(q->qdma, REG_TX_CPU_IDX(qid), q->idx_rsv |
++		       FIELD_PREP(TX_RING_CPU_IDX_MASK, q->tx_next));
++}
++
++/* A burst of the stack ends here, but its last packet was not queued, or went
++ * to another ring than the packets before it.
++ */
++static void airoha_dev_tx_kick(struct airoha_gdm_dev *dev, u16 txq)
++{
++	struct airoha_qdma *qdma = rcu_dereference(dev->qdma);
++	unsigned long rings = dev->tx_kick[txq];
++	int qid;
++
++	dev->tx_kick[txq] = 0;
++	for_each_set_bit(qid, &rings, qdma->eth->soc->tx_ring) {
++		struct airoha_queue *q = &qdma->q_tx[qid];
++
++		spin_lock_bh(&q->lock);
++		airoha_qdma_tx_doorbell(q);
++		spin_unlock_bh(&q->lock);
++		if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++			airoha_xpon_pcpu_inc(dev, tx_doorbell_writes);
++	}
++}
++
+ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 				     struct net_device *netdev,
+ 				     const struct airoha_xpon_tx_info *xpon)
+@@ -4525,7 +4563,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_xpon_oam_handler *handler = NULL;
+ 	struct airoha_xpon_tx_info classified;
+-	bool xpon_oam = xpon && xpon->oam, once = false;
++	bool more, xpon_oam = xpon && xpon->oam, once = false;
+ 	u32 nr_frags, tag = 0, msg0, msg1, len;
+ 	struct airoha_queue_entry *e;
+ 	struct airoha_qdma *qdma;
+@@ -4533,7 +4571,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 	struct airoha_queue *q;
+ 	LIST_HEAD(tx_list);
+ 	int i = 0, qid, chn;
+-	u16 index;
++	u16 index, sq = skb_get_queue_mapping(skb);
+ 	u8 fport;
+ 
+ 	rcu_read_lock();
+@@ -4654,6 +4692,9 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 		/* Counted and changed already; the sender repeats these. */
+ 		if (once)
+ 			goto error;
++		/* the stack ends its burst on this answer */
++		if (!xpon_oam && dev->tx_kick[sq])
++			airoha_dev_tx_kick(dev, sq);
+ 		rcu_read_unlock();
+ 
+ 		return NETDEV_TX_BUSY;
+@@ -4723,6 +4764,7 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 		i++;
+ 	}
+ 	q->queued += i;
++	q->tx_next = index;
+ 	if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
+ 		airoha_atomic64_max(&dev->xpon_dp_stats.tx_ring_high_watermark,
+ 				    q->queued);
+@@ -4741,12 +4783,9 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 		}
+ 	}
+ 
+-	if (xpon_oam || netif_xmit_stopped(txq) || !netdev_xmit_more()) {
+-		/* Ensure descriptor writes are visible before ringing doorbell. */
+-		dma_wmb();
+-		airoha_qdma_rmw(qdma, REG_TX_CPU_IDX(qid),
+-				TX_RING_CPU_IDX_MASK,
+-				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
++	more = !xpon_oam && !netif_xmit_stopped(txq) && netdev_xmit_more();
++	if (!more) {
++		airoha_qdma_tx_doorbell(q);
+ 		if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
+ 			airoha_xpon_pcpu_inc(dev, tx_doorbell_writes);
+ 	}
+@@ -4755,6 +4794,14 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 		airoha_xpon_pcpu_inc(dev, tx_qdma_enq);
+ 
+ 	spin_unlock_bh(&q->lock);
++
++	if (more) {
++		dev->tx_kick[sq] |= BIT(qid);
++	} else if (!xpon_oam) {
++		dev->tx_kick[sq] &= ~BIT(qid);
++		if (dev->tx_kick[sq])
++			airoha_dev_tx_kick(dev, sq);
++	}
+ 	rcu_read_unlock();
+ 
+ 	return NETDEV_TX_OK;
+@@ -4783,6 +4830,9 @@ static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
+ 
+ 	dev_kfree_skb_any(skb);
+ 	netdev->stats.tx_dropped++;
++	/* OAM frames come without the lock of the TX queue */
++	if (!xpon_oam && dev->tx_kick[sq] && !netdev_xmit_more())
++		airoha_dev_tx_kick(dev, sq);
+ 	rcu_read_unlock();
+ 
+ 	return NETDEV_TX_OK;
+@@ -6314,6 +6364,12 @@ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
+ 		return -ENOMEM;
+ 	}
+ 
++	dev = netdev_priv(netdev);
++	dev->tx_kick = devm_kcalloc(eth->dev, netdev->num_tx_queues,
++				    sizeof(*dev->tx_kick), GFP_KERNEL);
++	if (!dev->tx_kick)
++		return -ENOMEM;
++
+ 	netdev->netdev_ops = &airoha_netdev_ops;
+ 	netdev->ethtool_ops = &airoha_ethtool_ops;
+ 	netdev->max_mtu = AIROHA_MAX_MTU;
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index 974ff17..e2b7ebd 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -245,6 +245,8 @@ struct airoha_queue {
+ 	int ndesc;
+ 	int free_thr;
+ 	int buf_size;
++	u32 idx_rsv;		/* CPU_IDX register without the index */
++	u16 tx_next;		/* first descriptor the hw does not own yet */
+ 	bool txq_stopped;
+ 
+ 	struct napi_struct napi;
+@@ -737,6 +739,11 @@ struct airoha_gdm_dev {
+ 	u64 cpu_tx_packets;
+ 	u64 fwd_tx_packets;
+ 
++	/* QDMA rings with packets of a TX queue the hw does not know of yet.
++	 * Protected by the lock of the TX queue.
++	 */
++	u32 *tx_kick;
++
+ 	u32 flags;
+ 	int nbq;
+ 
+-- 
+2.47.3
+

@@ -433,6 +433,9 @@ u32 ponsim_mac(u32 reg)
 
 static bool sim_phy_stalls(u32 reg)
 {
+	/* The GW040-NS survives 0x0408 with the receiver locked. */
+	if (reg == 0x0408 && sim.ext_works && sim.phy_locked)
+		return false;
 	return reg == 0x0408 || reg == 0x040c || reg == 0x021c || reg == 0x05e0;
 }
 
@@ -896,6 +899,7 @@ void ponsim_reset(void)
 	sim.pma_level = 0;
 	sim.sta1_reads = sim.pll_resets = 0;
 	sim.rearm_ms = 5;
+	sim.ext_works = false;
 	memcpy(sim.serial, "SIMU\x12\x34\x56\x78", 8);
 	sim.mpi_stuck = sim.gem_stuck = sim.ploamu_stuck = false;
 	sim.irq_dead = sim.phy_irq_stuck = false;

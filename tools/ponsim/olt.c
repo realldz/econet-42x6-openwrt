@@ -102,6 +102,10 @@ static void olt_discover(void)
 	if (!ponsim_upstream_locked())
 		return;
 	sim.mac[GPON_INT_STATUS / 4] |= INT_SN_ONU_SEND_O3;
+	if (o->needs_ext && !(sim.phy[0x0408 / 4] & 0xffff)) {
+		o->sn_missed++;
+		return;
+	}
 	put_unaligned_be32(sim.mac[GPON_VENDOR_ID / 4], o->sn);
 	put_unaligned_be32(sim.mac[GPON_VS_SN / 4], o->sn + 4);
 	o->sn_seen++;
