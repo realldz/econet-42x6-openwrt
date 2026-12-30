@@ -15,8 +15,8 @@ Everything else needs `--with-pon`: the driver sources in `files/`, the hooks
 service in `base-files/`. The board device tree describes the hardware
 (`en7523-vgp42x6v1.dts` + `en7523-vgp42x6v1-pon.dtsi`).
 
-**State:** tested in simulation and against the vendor firmware. On a real
-vGP-42X6V1 only the start without a fibre was seen. The first use is described in
+**State:** tested in simulation and against the vendor firmware. A real
+vGP-42X6V1 receives the OLT with it, laser off; nothing has been sent yet. The first use is described in
 [docs/gpon-bringup.md](../../docs/gpon-bringup.md), the port itself in
 [docs/pon-port.md](../../docs/pon-port.md).
 
@@ -30,7 +30,7 @@ vGP-42X6V1 only the start without a fibre was seen. The first use is described i
 | Ethernet/PCS port (`airoha_eth` hooks, NPU shim, PCS API, `airoha_wed.h` forward decl.) | `.../patches-6.18/940-01`..`940-06` + `overlay/drivers/net/ethernet/airoha/airoha_wed.h` (via `apply-pon.sh`) | OpenWrt + `scripts/apply-overlay.sh` |
 | EN7523 bring-up and fixes, shared with the VNPT GW040-NS port, without its NPU and WED part (`950-43`, `47`, `52`, `53`) | `patches-6.18/950-*`, `963` | `--with-pon` |
 | What the vGP-42X6V1 needs on top, standard conformance and fixes | `patches-6.18/970-*` | `--with-pon` |
-| `/etc/init.d/gpon`, `gpon-report`, emergency-stop hook | `base-files/` | `apply-pon.sh --with-pon` |
+| `/etc/init.d/gpon`, `gpon-report`, `gpon-test`, emergency-stop hook | `base-files/` | `apply-pon.sh --with-pon` |
 | pinctrl + reset-pulse prerequisites | `.../patches-6.18/202-29`, `202-30` | OpenWrt, during the build |
 | Symbol selection + kmod packages | `buildroot-patches/0007-target-airoha-enable-xpon.patch` (and `0006` for the optical frontend) | `scripts/apply-overlay.sh --with-pon` |
 | Board device tree (GDM2, `xpon`, `xpon_phy`, `pon_pcs`, `scu_reg`, `bob` + `gpon_serial` cell) | `../overlay/target/linux/airoha/dts/en7523-vgp42x6v1{,-pon}.dtsi` | `scripts/apply-overlay.sh` |

@@ -830,7 +830,9 @@ all `[hardware]`:
 * **Undecoded-register guards** (`950-02`, `950-03`): `0x0408`
   (`XPON_GPON_EXT_PREAMBLE`) is not decoded on EN7523 -- *any* access, read
   or write, takes the SoC down, which is why booting with fibre connected
-  hung while a dark boot survived. Writes are skipped, reads return 0. The
+  hung while a dark boot survived. (Later finding: the register exists. A
+  GW040-NS writes it after PHY_READY and needs it for O5, see
+  [gpon-bringup.md](gpon-bringup.md), section 6.) Writes are skipped, reads return 0. The
   TX FEC status registers (`0x021c`/`0x040c`) sit in the same undecoded block
   and report `-EOPNOTSUPP` instead; that path is reached from OMCI telemetry,
   which is why opening the LuCI OMCI page used to hang the board.

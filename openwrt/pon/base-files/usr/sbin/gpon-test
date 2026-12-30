@@ -1,0 +1,365 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# One round of hardware tests for the PON port, in stages, with one archive at the
+# end. docs/gpon-silicon-test.md says what each stage needs and what it proves.
+#
+# usage: gpon-test            the stages that cannot send light: check, rx, export
+#        gpon-test check      which board, which image, is everything there; reads only
+#        gpon-test rx [S]     does the receiver work, over S seconds (default 60)
+#        gpon-test meter      write down what an optical power meter says, laser off
+#        gpon-test register   is 0x1faf0408 safe on this board, laser off; may hang it
+#        gpon-test tx [S]     LASER ON for at most S seconds (default 180, at most 600)
+#        gpon-test service    OMCI, VLAN, PPPoE, Internet; after a good tx, laser on
+#        gpon-test fibre [N]  pull the fibre N times (default 5), laser on
+#        gpon-test reboot     note the state before a reboot; again after it: compare
+#        gpon-test export     pack the results, without anything that names you
+#
+# tx, service and fibre need your own OLT or the written consent of its operator. They
+# ask for it every time, they refuse to start unless the stages before them passed on
+# this very image, and the port listens again when they end, however they end.
+
+DIR=/etc/gpon/test		# small text files, survives a reboot
+DEV=/sys/bus/platform/devices/1fb60000.xmac
+PHY=/sys/bus/platform/devices/1faf0000.phy
+PAR=/sys/module/phy_airoha_xpon/parameters/en7523_allow_ext_preamble
+BOARD='econet,vgp-42x6v1'
+LIGHT=				# set while this script has allowed the laser
+bad=0
+
+say() { echo "$*" | tee -a "$LOG"; }
+pass() { say "PASS     $*"; }
+fail() { say "FAIL     $*"; bad=1; }
+unknown() { say "UNKNOWN  $*"; }
+stop() { say "STOP     $*"; exit 1; }
+val() { cat "$1" 2>/dev/null; }
+field() { echo "$1" | sed -n "s/.*\b$2=\([^ ]*\).*/\1/p"; }
+status() { omcictl status 2>/dev/null | sed '/^$/,$d' | sed -n "s/^$1: *//p"; }
+state() { status state; }	# 1 to 7, as in O1 to O7
+diag() { cat /sys/kernel/debug/*-0070/diag 2>/dev/null; }
+bit() { [ $((($1 >> $2) & 1)) = 1 ]; }
+image() { (. /etc/openwrt_release; echo "$DISTRIB_REVISION, Linux $(uname -r) $(uname -v)"); }
+done_ok() { image > "$DIR/$1.ok"; }
+need() { [ "$(val "$DIR/$1.ok")" = "$(image)" ] || stop "first run: gpon-test $1 (it has to pass on this image)"; }
+num() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+
+# From here on only listening, whatever happened.
+dark() {
+	[ -n "$LIGHT" ] || return 0
+	LIGHT=
+	uci -q revert gpon
+	/etc/init.d/gpon stop > /dev/null 2>&1
+	if [ -d /sys/module/airoha_xpon ]; then
+		say "FAIL     the driver did not unload. PULL THE FIBRE and switch the unit off"
+		return 1
+	fi
+	/etc/init.d/gpon start > /dev/null 2>&1
+	say "the laser is off again, mode $(uci -q get gpon.main.mode)"
+}
+
+ask() {
+	local a
+	printf '%s\n> ' "$1"
+	read -r a || a=
+	[ "$a" = "$2" ]
+}
+
+allow() {
+	[ -t 0 ] || stop "this stage asks questions, run it in a terminal"
+	echo
+	echo "This switches the laser on. On a network that is not yours it can cut off all"
+	echo "other customers on the same fibre, and nobody has measured this board's bursts."
+	ask "Is this your own OLT, or do you have the operator's written consent? Type: I MAY SEND ON THIS OLT" \
+		'I MAY SEND ON THIS OLT' || stop "not confirmed, the laser stays off"
+	ask "Can you pull the fibre within a few seconds? Type: YES" YES || stop "not confirmed, the laser stays off"
+}
+
+# Only in memory: after a reboot the port listens again.
+light() {
+	LIGHT=1
+	uci set gpon.main.mode=on
+	/etc/init.d/gpon restart > /dev/null 2>&1
+	[ -d /sys/module/airoha_xpon ] || stop "the driver does not load"
+}
+
+# Anything here ends a stage with the laser at once.
+unsafe() {
+	local d a t
+	d=$(diag) a=$(echo "$d" | sed -n 's/^alarm: *\(0x[0-9a-f]*\).*/\1/p')
+	[ -n "$a" ] || { echo "the optical front end does not answer"; return 0; }
+	bit "$a" 11 && { echo "light outside a burst"; return 0; }
+	bit "$a" 10 && { echo "transmitter fault"; return 0; }
+	bit "$a" 9 && { echo "too hot"; return 0; }
+	bit "$a" 3 && { echo "laser current too high"; return 0; }
+	bit "$a" 1 && { echo "transmit power too high"; return 0; }
+	[ "$(field "$(echo "$d" | grep '^ready')" i2c_failed)" = 1 ] && { echo "I2C errors"; return 0; }
+	t=$(status bosa-temperature-mc)
+	case "$t" in ''|*[!0-9-]*) echo "no temperature"; return 0 ;; esac
+	[ "$t" -lt 85000 ] || { echo "$((t / 1000)) degrees"; return 0; }
+	[ "$(val $DEV/gpon_emergency_stop)" != 1 ] || { echo "the OLT disabled this ONU"; return 0; }
+	return 1
+}
+
+check() {
+	local d m
+	say "== check"
+	m=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+	[ "$m" = "$BOARD" ] || stop "this is '$m', the test is for $BOARD only"
+	pass "board $m"
+	say "image    $(image), $(grep -q 'ubi\|squashfs' /proc/mounts && echo 'from flash' || echo 'from RAM')"
+	say "flash    $(dmesg | sed -n 's/.*spi-nand: \(.*\)/\1/p; s/.*spi-nand spi[0-9.]*: \(.*\)/\1/p' | head -n 2 | tr '\n' ' ')"
+	d=$(dmesg | grep -o 'EN7523 PMA: [0-9]* MHz crystal' | tail -n 1)
+	[ -n "$d" ] && pass "$d" || fail "no crystal line of the PHY driver"
+	[ -d /sys/module/airoha_xpon ] && pass "GPON driver loaded, mode $(uci -q get gpon.main.mode)" ||
+		fail "GPON driver not loaded: /etc/init.d/gpon start"
+	[ "$(val /sys/module/airoha_xpon/parameters/gpon_listen_only)" = Y ] && pass "it only listens" ||
+		fail "the driver may send: uci set gpon.main.mode=listen; uci commit gpon; /etc/init.d/gpon restart"
+	d=$(diag)
+	echo "$d" | grep -q '^silicon' && pass "optical front end: EN7571 $(echo "$d" | sed -n 's/^silicon //p')" ||
+		fail "the EN7571 does not answer"
+	echo "$d" | grep -q '^bob.*valid' && pass "laser calibration present" ||
+		unknown "no valid laser calibration: tx will refuse"
+	[ "$(field "$(echo "$d" | grep '^ready')" tx_enabled)" = 0 ] && pass "transmitter off, says the front end" ||
+		fail "transmitter not off"
+	[ "$(dmesg | grep -cE 'WARNING: |BUG|Oops|Internal error|Unable to handle')" = 0 ] && pass "no kernel warnings" ||
+		fail "kernel warnings, see export"
+	[ $bad = 0 ] && done_ok check
+}
+
+rx() {
+	local t=${1:-60} a b n d l0 l1 r
+	num "$t" || stop "seconds?"
+	need check
+	say "== rx, $t s"
+	a=$(val $DEV/gpon_ploam_rx) l0=$(val $PHY/rx_link)
+	sleep "$t"
+	b=$(val $DEV/gpon_ploam_rx) l1=$(val $PHY/rx_link)
+	say "receiver $l1"
+	d=$(diag | sed -n 's/^alarm: *\(0x[0-9a-f]*\).*/\1/p')
+	r=$(status bosa-rx-power-nw)
+	say "light    $(awk -v n="$r" 'BEGIN { if (n + 0 > 0) printf "%.2f dBm", 10 * log(n / 1000000) / log(10); else printf "?" }'), alarm $d"
+	if [ -n "$d" ] && bit "$d" 4; then
+		fail "no light from the OLT, or too little"
+	fi
+	[ "$(field "$l1" ready)" = 1 ] && pass "the receiver is locked" || fail "the receiver is not locked"
+	[ "$(field "$l0" lost_count)" = "$(field "$l1" lost_count)" ] && pass "and stayed locked" || fail "it lost the signal meanwhile"
+	n=$(($(field "$b" messages) - $(field "$a" messages)))
+	[ "$n" -gt 0 ] && pass "$n PLOAM messages" || fail "no PLOAM message"
+	[ "$(field "$b" dropped)" = 0 ] && [ "$(field "$b" fifo_errors)" = 0 ] && pass "none lost" || fail "messages lost: $b"
+	if val $DEV/gpon_discovery | grep -q 'count=[1-9]'; then
+		say "$(val $DEV/gpon_discovery)"
+		val $DEV/gpon_discovery | grep -q '^type=0x14 count=[1-9]' &&
+			say "note     this OLT wants extended bursts, tx will need the register of stage 'register'"
+	fi
+	[ $bad = 0 ] && done_ok rx
+}
+
+meter() {
+	local w v
+	need check
+	say "== meter"
+	echo "Fibre off, power meter on the PON connector, 1310 nm. Never look into it."
+	echo "Type what it shows, for example -50 or LO. Empty: not measured."
+	: > "$DIR/meter"
+	for w in "power on, boot loader" "Linux boots" "mode listen, after a minute" "mode off" "during a reboot"; do
+		printf '%s [dBm]: ' "$w"
+		read -r v || v=
+		case "$v" in ''|LO|lo) ;; *[!0-9.-]*) v= ;; esac
+		echo "$w: ${v:-not measured}" >> "$DIR/meter"
+	done
+	say "$(val "$DIR/meter")"
+	if grep -q 'not measured' "$DIR/meter"; then
+		unknown "not all moments measured: tx will refuse"
+	elif awk -F': ' '$2 !~ /^(LO|lo)$/ && $2 + 0 > -40 { f = 1 } END { exit !f }' "$DIR/meter"; then
+		fail "light with the laser off. Do not connect this unit to a network"
+	else
+		pass "dark in all of them"
+		done_ok meter
+	fi
+}
+
+register() {
+	local r
+	need rx
+	say "== register"
+	[ -w $PAR ] || stop "no such parameter"
+	if [ "$(val "$DIR/register.try")" = "$(image)" ]; then
+		rm -f "$DIR/register.try"
+		fail "the last try did not end: this board hangs on 0x1faf0408"
+		uci set gpon.main.extended_burst=0 && uci commit gpon
+		say "extended bursts are switched off in /etc/config/gpon"
+		return
+	fi
+	[ -t 0 ] || stop "this stage asks questions, run it in a terminal"
+	echo "The laser stays off. If this board does not like the register it hangs and needs a power cycle;"
+	echo "nothing is written to flash but a note. Run 'gpon-test register' again after that."
+	ask "Type: YES" YES || stop "not confirmed"
+	image > "$DIR/register.try"
+	sync
+	/etc/init.d/gpon stop > /dev/null 2>&1
+	echo 1 > $PAR
+	insmod airoha-xpon gpon_listen_only=1
+	sleep 15
+	r=$(dmesg | sed -n 's/.*xPON PHY ready: .*HW(\(0x[0-9a-f]*\)).*/\1/p' | tail -n 1)
+	echo 0 > $PAR
+	/etc/init.d/gpon restart > /dev/null 2>&1
+	rm -f "$DIR/register.try"
+	if [ -n "$r" ]; then
+		pass "0x1faf0408 can be read on this board: $r"
+		done_ok register
+	else
+		unknown "the driver did not get to it, was there light?"
+	fi
+}
+
+# The states as they come, one line for each change.
+follow() {
+	local end=$1 want=$2 t=0 s last= why
+	while [ $t -lt "$end" ]; do
+		if why=$(unsafe); then
+			fail "after $t s: $why"
+			return 2
+		fi
+		s=$(state)
+		[ "$s" = "$last" ] || say "$t s: O$s, onu-id $(status onu-id), power $(status bosa-tx-power-nw) nW, bias $(status bosa-bias-ua) uA"
+		last=$s
+		[ "$s" != "$want" ] || return 0
+		sleep 1
+		t=$((t + 1))
+	done
+	return 1
+}
+
+evidence() { gpon-report 5 > "$DIR/$1.report" 2>/dev/null; }
+
+tx() {
+	local t=${1:-180} r i
+	num "$t" && [ "$t" -ge 10 ] && [ "$t" -le 600 ] || stop "10 to 600 seconds"
+	need rx
+	need meter
+	say "== tx, at most $t s"
+	diag | grep -q '^bob.*valid' || stop "no valid laser calibration"
+	if val $DEV/gpon_discovery | grep -q '^type=0x14 count=[1-9]'; then
+		[ "$(uci -q get gpon.main.extended_burst)" = 0 ] || need register
+	fi
+	allow
+	light
+	follow "$t" 5
+	r=$?
+	evidence tx
+	case $r in
+	0)	pass "O5 reached"
+		i=0
+		while [ $i -lt 30 ]; do
+			unsafe > /dev/null && { fail "$(unsafe)"; break; }
+			sleep 1
+			i=$((i + 1))
+		done
+		[ "$(state)" = 5 ] && pass "and held for 30 s" || fail "it did not hold"
+		[ $bad = 0 ] && done_ok tx ;;
+	1)	fail "no O5 in $t s, last state: O$(state)"
+		case "$(state)" in
+		3) say "hint     the OLT does not hear us: burst overhead, extended preamble, light level" ;;
+		4) say "hint     the OLT hears us but does not finish ranging: delay, burst position" ;;
+		*) say "hint     Upstream_Overhead is missing: does the OLT look for new ONUs?" ;;
+		esac ;;
+	esac
+}
+
+reachable() { ping -c 3 -W 2 "$1" > /dev/null 2>&1; }
+
+service() {
+	local i=0 w
+	need tx
+	say "== service"
+	allow
+	light
+	follow 180 5 || { evidence service; return; }
+	while [ $i -lt 60 ] && [ "$(status mib-objects)" = "$n0" ]; do sleep 1; i=$((i + 1)); done
+	sleep 20
+	say "OMCI     $(status rx-packets) in, $(status tx-packets) out, $(status mib-objects) objects, $(status unsupported) unsupported, state $(status agent-operational)"
+	[ "$(status rx-packets)" -gt 0 ] 2>/dev/null && pass "the OLT talks OMCI" || fail "no OMCI"
+	[ "$(val /sys/class/net/eth1/carrier)" = 1 ] && pass "eth1 has a carrier" || fail "eth1 has no carrier"
+	w=$(ubus call network.interface.wan status 2>/dev/null)
+	i=0
+	while [ $i -lt 60 ] && ! echo "$w" | grep -q '"up": true'; do
+		sleep 2
+		w=$(ubus call network.interface.wan status 2>/dev/null)
+		i=$((i + 2))
+	done
+	echo "$w" | grep -q '"up": true' && pass "wan is up ($(echo "$w" | sed -n 's/.*"proto": "\(.*\)".*/\1/p'))" || fail "wan is not up"
+	reachable 1.1.1.1 && pass "IPv4" || fail "no IPv4"
+	ip -6 route show default 2>/dev/null | grep -q . && { reachable 2606:4700:4700::1111 && pass "IPv6" || fail "no IPv6"; } || unknown "no IPv6 route"
+	w=$(unsafe) && fail "$w"
+	evidence service
+	[ $bad = 0 ] && done_ok service
+}
+
+fibre() {
+	local n=${1:-5} i=1
+	num "$n" && [ "$n" -ge 1 ] && [ "$n" -le 100 ] || stop "1 to 100 times"
+	need tx
+	say "== fibre, $n times"
+	allow
+	light
+	follow 180 5 || { evidence fibre; return; }
+	while [ $i -le "$n" ]; do
+		echo "$i of $n: pull the fibre, wait three seconds, put it back"
+		local t=0
+		while [ "$(state)" = 5 ] && [ $t -lt 120 ]; do sleep 1; t=$((t + 1)); done
+		[ $t -lt 120 ] || { unknown "$i: nothing happened in two minutes"; break; }
+		follow 120 5 && pass "$i: back in O5" || { fail "$i: not back"; break; }
+		i=$((i + 1))
+	done
+	evidence fibre
+	[ $bad = 0 ] && done_ok fibre
+}
+
+reboot_() {
+	local b
+	need check
+	say "== reboot"
+	b=$(val /proc/sys/kernel/random/boot_id)
+	if [ ! -s "$DIR/reboot.before" ]; then
+		echo "$b" > "$DIR/reboot.before"
+		say "noted. Now type: reboot, and run 'gpon-test reboot' again afterwards"
+		return
+	fi
+	[ "$(val "$DIR/reboot.before")" != "$b" ] || stop "still the same boot"
+	rm -f "$DIR/reboot.before"
+	[ "$(val /sys/module/airoha_xpon/parameters/gpon_listen_only)" = Y ] && pass "it listens after a reboot, laser off" || fail "it may send after a reboot"
+	pass "settings and notes survived"
+	[ $bad = 0 ] && done_ok reboot
+}
+
+export_() {
+	local o=/tmp/gpon-test-result
+	rm -rf $o
+	mkdir -p $o
+	# gpon-report masks what it prints; the notes of this script go through the same filter
+	gpon-report 10 > $o/report.txt 2>/dev/null
+	for f in "$DIR"/log "$DIR"/meter "$DIR"/*.report "$DIR"/*.ok; do
+		[ ! -f "$f" ] || gpon-report --mask < "$f" > "$o/${f##*/}"
+	done
+	tar -C "${o%/*}" -czf $o.tar.gz "${o##*/}"
+	rm -r $o
+	echo "$o.tar.gz: read it before you send it. Copy it with"
+	echo "  scp -O root@$(uci -q get network.lan.ipaddr | cut -d/ -f1):$o.tar.gz ."
+}
+
+mkdir -p $DIR
+LOG=$DIR/log
+[ ! -f $LOG ] || [ "$(wc -c < $LOG)" -lt 65536 ] || mv $LOG $LOG.old
+n0=$(status mib-objects)
+trap 'dark' EXIT
+trap 'exit 130' INT TERM HUP
+cmd=${1:-safe}
+[ $# = 0 ] || shift
+case "$cmd" in
+safe)	check; [ $bad = 1 ] || rx; export_ ;;
+check|rx|meter|register|tx|service|fibre) $cmd "$@" ;;
+reboot|export) ${cmd}_ ;;
+*)	sed -n '/^# usage/,/^#$/s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac
+dark || bad=1
+exit $bad

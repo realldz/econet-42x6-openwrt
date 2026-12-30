@@ -19,7 +19,9 @@ vGP-42X6V1.
 |---|---|---|
 | Ethernet, Wi-Fi, persistence, probe of the EN7571 | VERIFIED-SILICON | [status.md](../status.md), with images of `main`, not with this one |
 | An older xPON stack goes from O1 to O2 with fibre and receives nothing | VERIFIED-SILICON | [pon-port.md](../pon-port.md) sections 15 to 21 |
-| Access to `0x1faf0408` and `0x1faf040c` hangs the SoC | VERIFIED-SILICON | same; the driver does not touch them |
+| Access to `0x1faf0408` and `0x1faf040c` hung the SoC | VERIFIED-SILICON | same, with an older driver and at an unknown moment. `0x0408` is used with mode `on` since preview 4, only while the receiver is locked |
+| `0x1faf0408` can be used after PHY_READY on this board | UNKNOWN | `gpon-test register`. The GW040-NS does it and needs it for O5 |
+| With an OLT that sends Extended_Burst_Length, an ONU without that register stays in O3 | HYPOTHESIS for this board | seen on a GW040-NS; ponsim `test_extended_bursts` has both ways |
 | Research preview 1 boots from RAM and its PHY driver runs, without a fibre | VERIFIED-SILICON | a user's board with U-Boot 2026.01, `PHY wait` lines in [issue #3](https://github.com/realldz/econet-42x6-openwrt/issues/3); this version of the image has not been there yet |
 | Without a fibre `PHYSTA1` (`0x1faf0130`) bits 20:18 go back and forth between 0 and 2; `PMA_INT` is `0x18`, `CTRL0` `0x70000000`, `SERDES_CTRL0` `0x00100381` | VERIFIED-SILICON | same log, 67 s |
 | Bits 20:18 are one field, 6 is "ready"; bit 19 alone has no meaning | SOURCE-VERIFIED | vendor firmware and public vendor source; state 0 has no name anywhere |
@@ -34,8 +36,12 @@ vGP-42X6V1.
 | `0x1fb00860` reads `0xdeadbeef`: nothing there | SILICON-VERIFIED | same, and the GW040-NS |
 | Alarm `0x0015` with the laser off and no light: three thresholds, no fault | SOURCE-VERIFIED | thresholds in the EN7571 driver |
 | The transmitter cannot come on again while the system goes down | MODEL-TESTED | ponsim `test_shutdown`; it fails without 970-40 |
-| `TX_DISABLE` from power-on until the driver loads (about 34 s) | UNKNOWN | power meter from power-on, step S4 |
-| The receiver locks on this board | UNKNOWN | step S4 |
+| The transmitter does not even pulse after that | MODEL-TESTED | `test_shutdown` counts the changes of the pin; needs 970-41 |
+| It goes off in a panic and in an emergency restart | MODEL-TESTED | `test_panic`; a CPU that hangs with interrupts off is not covered |
+| `TX_DISABLE` from power-on until the driver loads (about 34 s) | UNKNOWN | power meter from power-on, `gpon-test meter` |
+| **M4, downstream**: the receiver locks and PLOAM messages arrive: `sta1=0x02180000`, ready, no loss, -23.87 dBm, 36 messages in 60 s, 204 in total, none dropped | **VERIFIED-SILICON** | preview 3 on **one** unit: Winbond 128 MiB, EN7571 revision 2, 25 MHz, listening only; [issue #3](https://github.com/realldz/econet-42x6-openwrt/issues/3#issuecomment-8217580370). Other revisions and long runs: UNKNOWN |
+| That OLT sends Upstream_Overhead and Extended_Burst_Length, three of each every ten seconds | VERIFIED-SILICON | same: `types=0x100002` is a bit for each type, bits 1 and 20 |
+| Quality of the reception, FEC | UNKNOWN | bit errors are only counted in O5; `rx_counters` of the PHY is new in preview 4 |
 | O1 to O5, ranging, password, keys, OMCI channel | MODEL-TESTED | ponsim, QEMU `service` |
 | O6 Popup, loss of signal, 100 and more fibre pulls, reconnect | MODEL-TESTED | ponsim `test_popup`, `test_fibre_pulls`, `test_flapping`, `test_chaos`; QEMU `service` |
 | O7 and its persistence over restart, power cut and sysupgrade | MODEL-TESTED | ponsim `test_emergency_stop`; QEMU `stop`, `keep` |

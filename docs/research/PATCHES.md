@@ -56,6 +56,9 @@ The last column uses the words of [EVIDENCE.md](EVIDENCE.md). "Ran on silicon" r
 | `970-27` | phy: airoha: xpon: leave 0x021c alone on EN7523 in the status dump too | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-39` | phy: airoha: xpon: restart a receiver that hangs in state 0 | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-40` | phy: airoha: xpon: keep the transmitter off when the system goes down | Trương Phạm Gia Nguyên | MODEL-TESTED |
+| `970-41` | phy: airoha: xpon: lock the transmitter and its pin in one step; off in a panic and an emergency restart | Trương Phạm Gia Nguyên | MODEL-TESTED |
+| `970-43` | phy: airoha: xpon: count how often the receiver came and went; downstream counters on request | Trương Phạm Gia Nguyên | MODEL-TESTED |
+| `970-46` | phy: airoha: xpon: touch 0x0408 only while the receiver is locked | Trương Phạm Gia Nguyên | MODEL-TESTED; the register itself: seen working on a GW040-NS only |
 
 ### Optical frontend
 
@@ -102,6 +105,7 @@ The last column uses the words of [EVIDENCE.md](EVIDENCE.md). "Ran on silicon" r
 | `970-15` | net: airoha: gpon: clear the ONU-ID in one place | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-26` | net: airoha: xpon: keep downstream PLOAM messages whole | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-31` | net: airoha: gpon: say less while waiting for the OLT | Trương Phạm Gia Nguyên | MODEL-TESTED |
+| `970-42` | net: airoha: gpon: show what the OLT asks of new ONUs | Trương Phạm Gia Nguyên | MODEL-TESTED |
 
 ### OMCI, GEM and T-CONT
 
@@ -161,6 +165,8 @@ The last column uses the words of [EVIDENCE.md](EVIDENCE.md). "Ran on silicon" r
 | `950-48` | net: airoha: ppe: look up flows under the RCU read lock | Trương Phạm Gia Nguyên | BUILD-TESTED; off unless `en7523_hw_offload=1` |
 | `950-49` | net: airoha: xpon: locking between the GPON driver and the network core | Trương Phạm Gia Nguyên | MODEL-TESTED (image) |
 | `950-90` | net: airoha: ppe: EN7523: use the SRAM port with the engine on, give the registers back | Trương Phạm Gia Nguyên | BUILD-TESTED; off unless `en7523_hw_offload=1` |
+| `970-44` | net: airoha: refill an RX ring that ran out of descriptors | Trương Phạm Gia Nguyên, after an upstream change by Vitaliy Sochnev | BUILD-TESTED here, tested in a model on the GW040-NS tree |
+| `970-45` | net: airoha: ring the doorbell without a read, and for every ring | Trương Phạm Gia Nguyên | same |
 
 ### Flash
 

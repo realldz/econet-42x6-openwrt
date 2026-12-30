@@ -46,7 +46,7 @@ STUBS = {
     "dmesg": "cat @/klog",
     "omcictl": f"""case "$*" in
 "config get serial") echo "key: 1"; echo "value: {SERIAL}" ;;
-status) printf 'state: 5\\nonu-id: 7\\n\\nidentity:\\n  serial: {SERIAL}\\n  password: hunter2\\n' ;;
+status) printf 'state: 5\\nonu-id: 7\\nbosa-rx-power-nw: 4000\\n\\nidentity:\\n  serial: {SERIAL}\\n  password: hunter2\\n' ;;
 esac""",
 }
 
@@ -64,9 +64,9 @@ class Board:
         self.root = root
         for d in ("etc/hotplug.d", "bin", "proc", "sys/module"):
             (root / d).mkdir(parents=True)
-        for f in ("etc/init.d/gpon", "etc/hotplug.d/platform/10-gpon", "usr/sbin/gpon-report"):
+        for f in ("etc/init.d/gpon", "etc/hotplug.d/platform/10-gpon", "usr/sbin/gpon-report", "usr/sbin/gpon-test"):
             text = (FILES / f).read_text()
-            text = re.sub(r'(^|[ ="(\[])/(etc|sys|proc)/', rf"\1{root}/\2/", text, flags=re.M)
+            text = re.sub(r'(^|[\t ="(\[])/(etc|sys|proc|tmp)/', rf"\1{root}/\2/", text, flags=re.M)
             (root / pathlib.Path(f).name).write_text(text)
         for name, body in STUBS.items():
             p = root / "bin" / name
@@ -152,6 +152,40 @@ def test_service(b):
     b.run("on", "start")
     check("a driver that does not load is an error", b.out.returncode == 1, b.out.returncode)
 
+    # the register for extended bursts
+    (b.root / "broken").unlink()
+    param = b.root / "sys/module/phy_airoha_xpon/parameters/en7523_allow_ext_preamble"
+    tries = b.root / "etc/gpon/extended-burst-tries"
+    param.parent.mkdir(parents=True)
+
+    def burst(mode, before="1", function="start"):
+        b.reset()
+        param.write_text(before + "\n")
+        b.run(mode, function)
+        return param.read_text().strip()
+
+    def settled():
+        for _ in range(40):
+            if not tries.exists():
+                return True
+            subprocess.run(["sleep", "0.1"])
+        return False
+    check("listening never touches the register", burst("listen") == "0" and not tries.exists())
+    check("an unknown mode does not either", burst("nonsense") == "0")
+    check("sending uses it", burst("on", "0") == "1" and tries.read_text().strip() == "1")
+    check("  and a start that lives is forgotten", settled())
+    tries.write_text("1\n")
+    check("one hang: tried again", burst("on") == "1" and tries.read_text().strip() == "2")
+    settled()
+    tries.write_text("2\n")
+    check("two hangs: left alone", burst("on") == "0" and tries.read_text().strip() == "2")
+    check("  and says so", "extended bursts are off" in (b.root / "log").read_text())
+    tries.write_text("1\n")
+    param.write_text("Y\n")
+    b.run("on", "shutdown")
+    check("an orderly reboot is no hang", not tries.exists())
+    shutil.rmtree(b.root / "sys/module/phy_airoha_xpon")
+
 
 def test_report(b):
     dev = b.root / "sys/bus/platform/devices/1fb60000.xmac"
@@ -184,7 +218,7 @@ def test_report(b):
     text = out.stdout
     check("the report ends well", out.returncode == 0, text)
     for s in ("40 MHz crystal", "state=2 sta1=0x03080000", "MAC +0, PHY +?", "PLOAM messages: +0 (messages=41", "bit errors: +0",
-              "ssr3=0xe0002820", "alarm bits:  tx-power-low tx-bias-low rx-power-low", "-> normal with the laser off",
+              "ssr3=0xe0002820", "alarm bits:  tx-power-low tx-bias-low rx-power-low", "-> our laser is off", "-> no light from the OLT",
               "eth1: carrier=down", "state=operational", "state: 5", "<MAC>", "<SERIAL>", "== kernel"):
         check(f"the report has {s!r}", s in text, text)
     for s in (SERIAL, "01ef2345", "01:ef:23:45", "hunter2", "02:11:22", "41424344"):
@@ -193,13 +227,208 @@ def test_report(b):
     (b.root / "klog.late").write_text("[    9.0] phy: xPON PHY wait: state=6 late\n")
     text = b.sh([str(b.root / "gpon-report"), "0"]).stdout
     check("a laser fault is named and not called normal",
-          "rx-power-low tx-fault" in text and "-> normal" not in text, text)
+          "rx-power-low tx-fault" in text and "laser is off" not in text, text)
     check("the receiver line is from the end of the wait", "state=6 late" in text, text)
+    # What a vGP-42X6V1 with a fibre showed (Preview 3), and what it could not say yet.
+    diag.write_text("ddmi rx_pwr: 0x0028\nready:       1 (tx_enabled=0 tx_fault=0 i2c_failed=0)\nalarm:       0x0005\n")
+    (dev / "gpon_ploam_rx").write_text("messages=204 dropped=0 types=0x100002 fifo_errors=0\n")
+    (dev / "gpon_bip").write_text("active=0 session=0 total=0 session_total=0\n")
+    (dev / "gpon_discovery").write_text("type=0x01 count=102 content=200000aaab5983200102\n"
+                                        "type=0x14 count=102 content=60380000000000000000\n")
+    phy = b.root / "sys/bus/platform/devices/1faf0000.phy"
+    phy.mkdir()
+    (phy / "rx_link").write_text("ready=1 ready_count=3 lost_count=2 restarts=5 seconds=61\n")
+    text = b.sh([str(b.root / "gpon-report"), "0"]).stdout
+    for t in ("our laser is off\n", "message types so far: Upstream_Overhead Extended_Burst_Length\n", "light from the OLT: -23.98 dBm",
+              "guard=32 bits, preamble type 1=0 type 2=0 bits, pattern=0xaa, delimiter=0xab5983, pre-assigned delay=258",
+              "preamble type 3 in O3/O4=96 O5=56 bytes", "+0 says nothing here", "ready_count=3 lost_count=2",
+              "normal for a VLAN or PPPoE interface"):
+        check(f"with a fibre the report has {t!r}", t in text, text)
+    check("light on the fibre is not called dark", "no light" not in text, text)
     check("a bad argument is refused", b.sh([str(b.root / "gpon-report"), "x"]).returncode == 2)
+
+
+def test_kit(b):
+    """gpon-test: when it may switch the laser on, and that it always switches it off again."""
+    root = b.root
+    dev, phy = (root / "sys/bus/platform/devices" / d for d in ("1fb60000.xmac", "1faf0000.phy"))
+    params = [root / "sys/module" / p for p in ("airoha_xpon/parameters/gpon_listen_only",
+                                                "phy_airoha_xpon/parameters/en7523_allow_ext_preamble")]
+    for d in (dev, phy, root / "tmp/sysinfo", root / "sys/kernel/debug/0-0070", *(p.parent for p in params)):
+        d.mkdir(parents=True, exist_ok=True)
+    calls, st = root / "calls", root / "state"
+    alarm = root / "sys/kernel/debug/0-0070/diag"
+    # The service: laser on or off follows from the mode, which only lives in "staged".
+    (root / "etc/init.d").mkdir(exist_ok=True)
+    svc = root / "etc/init.d/gpon"
+    svc.write_text(f"""#!/bin/sh
+echo "$1 $(uci -q get gpon.main.mode)" >> {calls}
+case "$1" in
+stop) [ -e {root}/stuck ] || rm -rf {root}/sys/module/airoha_xpon ;;
+*) mkdir -p {root}/sys/module/airoha_xpon/parameters
+   m=$(uci -q get gpon.main.mode); [ "$m" = on ] && echo N || echo Y
+   [ "$m" = on ] && [ -s {root}/on ] && sh {root}/on ;;
+esac > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only 2>/dev/null
+exit 0
+""")
+    svc.chmod(0o755)
+    stub = lambda n, t: ((root / "bin" / n).write_text("#!/bin/sh\n" + t), (root / "bin" / n).chmod(0o755))
+    stub("uci", f"""[ "$1" != -q ] || shift
+case "$*" in
+"get gpon.main.mode") cat {root}/staged 2>/dev/null || echo listen ;;
+"set gpon.main.mode=on") echo on > {root}/staged ;;
+"revert gpon") rm -f {root}/staged ;;
+"commit gpon") echo COMMIT >> {calls} ;;
+"get gpon.main.extended_burst") [ -s {root}/noext ] && echo 0 ;;
+esac""")
+    stub("omcictl", f"""case "$*" in
+"config get serial") echo "key: 1"; echo "value: {SERIAL}" ;;
+status) cat {st}; printf '\\nidentity:\\n  serial: {SERIAL}\\n' ;; esac""")
+    # a second of the script is 10 ms; the message counter runs
+    stub("sleep", f"""n=$(cat {root}/n 2>/dev/null || echo 0); n=$((n + $1)); echo $n > {root}/n
+echo "messages=$n dropped=0 types=0x100002 fifo_errors=0" > {dev}/gpon_ploam_rx
+[ ! -s {root}/tick ] || . {root}/tick
+exec /bin/sleep 0.01""")
+
+    def status(state=7, temp=45000):
+        st.write_text(f"state: {state}\nonu-id: 3\nbosa-rx-power-nw: 4000\nbosa-tx-power-nw: 0\nbosa-bias-ua: 0\n"
+                      f"bosa-temperature-mc: {temp}\nmib-objects: 9\n")
+
+    def front(alarm_bits="0x0005", bob="valid", tx=0):
+        alarm.write_text(f"silicon rev: 2\nready:       1 (tx_enabled={tx} tx_fault=0 i2c_failed=0 i2c_errors=0)\n"
+                         f"alarm:       {alarm_bits}\nbob:         {bob}, 512 bytes, source format big\n")
+
+    def fresh(done=("check", "rx", "meter", "register")):
+        shutil.rmtree(root / "etc/gpon/test", ignore_errors=True)
+        for f in ("staged", "on", "tick", "stuck", "noext", "calls"):
+            (root / f).unlink(missing_ok=True)
+        calls.write_text("")
+        params[0].parent.mkdir(parents=True, exist_ok=True)
+        params[0].write_text("Y\n")
+        params[1].write_text("0\n")
+        (root / "klog").write_text("[    1.0] phy: EN7523 PMA: 25 MHz crystal, NCPO 0x63886595\n")
+        (phy / "rx_link").write_text("ready=1 ready_count=1 lost_count=0 restarts=0 seconds=61\n")
+        (dev / "gpon_ploam_rx").write_text("messages=1 dropped=0 types=0x100002 fifo_errors=0\n")
+        (dev / "gpon_emergency_stop").write_text("0\n")
+        (dev / "gpon_discovery").write_text("type=0x01 count=9 content=200000aaab5983200102\ntype=0x14 count=9 content=1810\n")
+        (root / "tmp/sysinfo/board_name").write_text("econet,vgp-42x6v1\n")
+        (root / "etc/openwrt_release").write_text("DISTRIB_REVISION='r1'\n")
+        status()
+        front()
+        kit("nothing")
+        for s in done:
+            (root / f"etc/gpon/test/{s}.ok").write_text(b.sh(["-c", "echo \"r1, Linux $(uname -r) $(uname -v)\""]).stdout)
+
+    def kit(*args, say="", tty=True, kill=None):
+        import pty
+        import signal
+        import time
+        env = {"PATH": f"{root}/bin:{os.environ['PATH']}"}
+        a, s = pty.openpty() if tty else (None, subprocess.DEVNULL)
+        if say:
+            os.write(a, say.encode())
+        p = subprocess.Popen(SHELL + [str(root / "gpon-test"), *args], env=env, text=True, stdin=s,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        if kill:
+            time.sleep(1)
+            os.kill(p.pid, getattr(signal, kill))
+        out = p.communicate(timeout=60)[0]
+        if tty:
+            os.close(a)
+            os.close(s)
+        return p.returncode, out
+
+    def went_on():
+        return "restart on" in calls.read_text()
+
+    def is_dark():
+        c = calls.read_text()
+        return not (root / "staged").exists() and "COMMIT" not in c and (not went_on() or c.strip().endswith("start listen"))
+    YES = "I MAY SEND ON THIS OLT\nYES\n"
+
+    fresh(done=())
+    rc, out = kit("check")
+    check("kit: check passes on a good board", rc == 0 and (root / "etc/gpon/test/check.ok").exists(), out)
+    rc, out = kit("rx", "5")
+    check("kit: rx passes with light and messages", rc == 0 and "PLOAM messages" in out and "-23.98 dBm" in out, out)
+    front("0x0015")
+    rc, out = kit("rx", "5")
+    check("kit: rx fails without light", rc == 1 and "no light from the OLT" in out, out)
+    front()
+    (root / "tmp/sysinfo/board_name").write_text("vnpt,gw040-ns\n")
+    rc, out = kit("check")
+    check("kit: another board is refused", rc == 1 and "only" in out, out)
+
+    for miss in ("rx", "meter", "register"):
+        fresh(done={"check", "rx", "meter", "register"} - {miss})
+        rc, out = kit("tx", "10", say=YES)
+        check(f"kit: no light without {miss}", rc == 1 and not went_on() and f"gpon-test {miss}" in out, out)
+    fresh()
+    (root / "etc/gpon/test/rx.ok").write_text("r0, another image\n")
+    rc, out = kit("tx", "10", say=YES)
+    check("kit: results of another image do not count", rc == 1 and not went_on(), out)
+    for what, answer in (("a wrong answer", "yes\nYES\n"), ("half an answer", "I MAY SEND ON THIS OLT\nno\n")):
+        fresh()
+        rc, out = kit("tx", "10", say=answer)
+        check(f"kit: no light after {what}", rc == 1 and not went_on(), out)
+    fresh()
+    rc, out = kit("tx", "10", tty=False)
+    check("kit: no light without a terminal", rc == 1 and not went_on(), out)
+    fresh()
+    front(bob="not loaded")
+    rc, out = kit("tx", "10", say=YES)
+    check("kit: no light without a calibration", rc == 1 and not went_on(), out)
+    fresh()
+    rc, out = kit("tx", "9999", say=YES)
+    check("kit: no light for hours", rc == 1 and not went_on(), out)
+
+    fresh()
+    (root / "on").write_text(f"sed -i 's/^state: 7/state: 5/' {st}\n")
+    rc, out = kit("tx", "20", say=YES)
+    check("kit: tx reaches O5, then dark", rc == 0 and went_on() and is_dark() and "O5 reached" in out, out + calls.read_text())
+    fresh()
+    (root / "on").write_text(f"sed -i 's/^state: 7/state: 3/' {st}\n")
+    rc, out = kit("tx", "20", say=YES)
+    check("kit: stuck in O3, then dark, with a hint", rc == 1 and is_dark() and "does not hear us" in out, out)
+    for what, bits in (("transmitter fault", 10), ("light outside a burst", 11), ("too hot", 9), ("laser current too high", 3)):
+        fresh()
+        (root / "tick").write_text(f"[ ! -e {root}/staged ] || sed -i 's/^alarm.*/alarm:       0x{1 << bits:04x}/' {alarm}\n")
+        rc, out = kit("tx", "600", say=YES)
+        check(f"kit: {what} ends it at once", rc == 1 and went_on() and is_dark() and what in out and "no O5" not in out, out)
+    fresh()
+    (root / "on").write_text(f"rm {alarm}\n")
+    rc, out = kit("tx", "600", say=YES)
+    check("kit: a silent front end ends it at once", rc == 1 and is_dark() and "does not answer" in out, out)
+    for sig in ("SIGTERM", "SIGHUP", "SIGINT"):
+        fresh()
+        rc, out = kit("tx", "600", say=YES, kill=sig)
+        check(f"kit: {sig} leaves it dark", went_on() and is_dark() and rc != 0, f"{rc} {out} {calls.read_text()}")
+    fresh()
+    (root / "stuck").touch()
+    rc, out = kit("tx", "10", say=YES)
+    check("kit: a driver that stays is not called dark", rc == 1 and "PULL THE FIBRE" in out and "laser is off again" not in out, out)
+
+    fresh(done=("check", "rx"))
+    rc, out = kit("meter", say="LO\n-60\nLO\nLO\nLO\n")
+    check("kit: meter, dark", rc == 0 and "dark in all" in out, out)
+    rc, out = kit("meter", say="LO\n2.1\nLO\nLO\nLO\n")
+    check("kit: meter, light", rc == 1 and "Do not connect" in out, out)
+    fresh(done=("check", "rx"))
+    rc, out = kit("meter", say="LO\n\nLO\nLO\nLO\n")
+    check("kit: meter, one not measured", "tx will refuse" in out and not (root / "etc/gpon/test/meter.ok").exists(), out)
+
+    fresh(done=("check", "rx"))
+    (root / "etc/gpon/test/log").write_text(f"serial {SERIAL} 02:11:22:33:44:55\n")
+    b.sh(["-c", f"cp {root}/gpon-report {root}/bin/gpon-report; chmod 755 {root}/bin/gpon-report"])
+    rc, out = kit("export")
+    text = subprocess.run(["tar", "-xzOf", root / "tmp/gpon-test-result.tar.gz"], text=True, stdout=subprocess.PIPE).stdout
+    check("kit: the archive has the log and the report", "<SERIAL>" in text and "== S4" in text, out + text)
+    check("kit: and names nobody", SERIAL not in text and "02:11:22" not in text, text)
 
 
 with tempfile.TemporaryDirectory(prefix="gpon-service-") as tmp:
     board = Board(pathlib.Path(tmp).resolve())
     test_service(board)
     test_report(board)
+    test_kit(board)
 sys.exit(failed != 0)

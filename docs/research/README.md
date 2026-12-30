@@ -1,19 +1,20 @@
 # vGP-42X6V1 GPON research preview
 
-> **EXPERIMENTAL. NOT SILICON-VALIDATED.** No vGP-42X6V1 has reached O5 with this code, and nobody
-> has measured the laser of this board under it. It is published for review and to prepare a hardware
+> **EXPERIMENTAL. TRANSMISSION IS NOT SILICON-VALIDATED.** No vGP-42X6V1 has reached O5 with this
+> code, and nobody has measured the laser of this board under it. It is published for review and to prepare a hardware
 > test, not for use.
 
 | Question | Answer |
 |---|---|
 | What is it | The GPON stack for the vGP-42X6V1 (EN7523 + EN7571): drivers, OMCI, service, tests |
 | Based on | `main` of [realldz/econet-42x6-openwrt](https://github.com/realldz/econet-42x6-openwrt) at `7f6aa01`, OpenWrt `9b95be917b`, Linux 6.18.54 |
-| Best result on a real vGP-42X6V1 | O2, nothing received (2026-10, older code) |
+| Best result on a real vGP-42X6V1 | receives the OLT: PHY ready, PLOAM messages, none lost (preview 3, one unit, laser off) |
 | Best result in a model | O5, OMCI, PPPoE with traffic, recovery, for both crystals |
 | Laser | off by default at three levels, see [Safety](#safety) |
 | Evidence for every claim | [EVIDENCE.md](EVIDENCE.md) |
 | Every patch, its origin and licence | [PATCHES.md](PATCHES.md) |
-| First use on hardware | [gpon-bringup.md](../gpon-bringup.md) |
+| First use on hardware | [gpon-silicon-test.md](../gpon-silicon-test.md), background in [gpon-bringup.md](../gpon-bringup.md) |
+| Security fixes | [security-2026-12.md](../security-2026-12.md) |
 
 Another EN7523 board, the VNPT GW040-NS, reaches O5 with an earlier version of the shared drivers.
 That says the drivers can work on this SoC. It says **nothing** about this board: the PMA setup is
@@ -35,6 +36,29 @@ different, and the GW040-NS does not lock with the values this one is expected t
 * **Fixes that came out of work on the GW040-NS.** A race between closing the PON port and stopping
   the packet processor, the access to its SRAM (`950-90`), and a bad block table that mixed up old and
   new status for 64 of 1024 blocks (`963`).
+
+## New in preview 4
+
+* **Extended bursts.** Mode `on` now does what Extended_Burst_Length asks for. Preview 3 ignored it;
+  the OLT of the first tester sends it, and a GW040-NS in the same place never left O3.
+* **Laser.** The lock at shutdown leaves no window for a pulse any more, and a panic or an emergency
+  restart switches the transmitter off too.
+* **Two Ethernet fixes.** Packets could stay in a transmit ring after a burst of the network stack that
+  ended with a drop or in another ring, and a receive ring that ran empty stayed dead.
+* **`gpon-report`** names message types, tells light, laser and carrier apart, shows what the OLT asks
+  of new ONUs and how often the receiver lost it, and no longer says "no light" when there is light.
+* **`gpon-test`**, one round of hardware tests in stages.
+* **uhttpd and ten other packages** with their security fixes.
+
+## Known issues
+
+* O5, OMCI and traffic have never been seen on this board.
+* The register `0x1faf0408` may hang it. `gpon-test register` finds out with the laser off.
+* The burst position and the light level are unknown. No model covers them.
+* A CPU that hangs with interrupts off keeps the transmitter as it was until the watchdog of the SoC acts.
+  What TX_DISABLE does during a reset is not known either.
+* Hardware NAT, WED and NPU offload are off, and are not supported in this preview.
+* IPv6 multicast (MLD) from the OLT and the ZTE profile are only tested in a model.
 
 ## Architecture
 

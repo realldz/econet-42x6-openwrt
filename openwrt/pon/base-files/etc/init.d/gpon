@@ -7,12 +7,16 @@
 # it to send.
 
 START=19	# before network
+STOP=91	# see shutdown
 
 STATE=/etc/gpon
 STOPPED=$STATE/emergency-stop	# written by /etc/hotplug.d/platform/10-gpon
 TRIES=$STATE/unfinished-boots
 MAX_TRIES=3
 SETTLE=120
+BURST=$STATE/extended-burst-tries	# starts with it that did not live for $SETTLE seconds
+BURST_MAX=2
+BURST_PARAM=/sys/module/phy_airoha_xpon/parameters/en7523_allow_ext_preamble
 
 say() { logger -s -t gpon "$*"; }
 
@@ -34,6 +38,33 @@ boot() {
 	sync
 	start
 	( sleep $SETTLE; rm -f $TRIES ) < /dev/null > /dev/null 2>&1 &
+}
+
+# An OLT that sends Extended_Burst_Length does not hear an ONU that ignores it:
+# a sister board stayed in O3 until its PHY register was written, and reached O5
+# after that. The same register hung another board, with an older driver that did
+# not wait for the PHY. So: only with mode 'on', and not again after two starts
+# that did not live long.
+extended_burst() {
+	local want n=0
+
+	[ -w $BURST_PARAM ] || return 0
+	echo 0 > $BURST_PARAM
+	[ "$1" = on ] || return 0
+	config_get want main extended_burst auto
+	[ "$want" != 0 ] || return 0
+
+	[ -s $BURST ] && read -r n < $BURST
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	if [ "$n" -ge $BURST_MAX ]; then
+		say "extended bursts are off: the last $n starts with them ended within $SETTLE s. To try again: rm $BURST"
+		return 0
+	fi
+	mkdir -p $STATE
+	echo $((n + 1)) > $BURST
+	sync
+	echo 1 > $BURST_PARAM
+	( sleep $SETTLE; rm -f $BURST ) < /dev/null > /dev/null 2>&1 &
 }
 
 start() {
@@ -59,7 +90,9 @@ start() {
 		args="$args gpon_emergency_stop=1"
 	fi
 
+	extended_burst $mode
 	if ! insmod airoha-xpon $args; then
+		rm -f $BURST
 		say "cannot load airoha-xpon"
 		return 1
 	fi
@@ -71,4 +104,10 @@ start() {
 
 stop() {
 	[ ! -d /sys/module/airoha_xpon ] || rmmod airoha-xpon
+}
+
+# Nothing to unload here, the driver switches the laser off by itself. But this
+# is an orderly end and no hang.
+shutdown() {
+	[ ! -d /sys/module/airoha_xpon ] || [ "$(cat $BURST_PARAM 2>/dev/null)" != Y ] || rm -f $BURST
 }

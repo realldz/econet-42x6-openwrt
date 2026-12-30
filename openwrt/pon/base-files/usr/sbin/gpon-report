@@ -6,11 +6,15 @@
 # register itself. The serial number, passwords and MAC addresses are left out.
 #
 # usage: gpon-report [SECONDS]	time between the two samples (default 10)
+#        gpon-report --mask	only take those out of what comes in
 
 T=${1:-10}
+MASK=
+[ "$T" != --mask ] || MASK=1 T=0
 case "$T" in ''|*[!0-9]*) echo "usage: gpon-report [SECONDS]" >&2; exit 2 ;; esac
 
 DEV=/sys/bus/platform/devices/1fb60000.xmac
+PHY=/sys/bus/platform/devices/1faf0000.phy
 KLOG=$(dmesg)
 SERIAL=$(omcictl config get serial 2>/dev/null | sed -n 's/^value: //p')
 
@@ -23,13 +27,15 @@ mask() {
 		-e "${tail:+s/[0-9A-Za-z]*$tail/<SERIAL>/Ig}"
 }
 
+[ -z "$MASK" ] || { mask; exit; }
+
 log() { echo "$KLOG" | grep -E "$1" | tail -n "${2:-1}" | sed 's/^/  /'; }
 val() { cat "$1" 2>/dev/null || echo "?"; }
 irq() { awk -v n="$1" '$NF == n { s = 0; for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i; print s; f = 1 } END { if (!f) print "?" }' /proc/interrupts; }
 field() { echo "$1" | sed -n "s/.*\b$2=\([^ ]*\).*/\1/p"; }
 link() { [ "$(cat "$1/operstate" 2>/dev/null)" = down ] && [ -z "$(cat "$1/carrier" 2>/dev/null)" ] && echo "down" || val "$1/carrier"; }
-# Alarm bits of the optical front end. 0x15 is what a port without light and with
-# the laser off always shows.
+# Alarm bits of the optical front end. With the laser off transmit power and bias
+# are always low (0x5); 0x10 is the receive power.
 alarms() {
 	local v=$(($1)) i=0 n out=
 	for n in tx-power-low tx-power-high tx-bias-low tx-bias-high rx-power-low rx-power-high \
@@ -39,7 +45,37 @@ alarms() {
 	done
 	echo "  alarm bits: ${out:- none}"
 	[ $((v & ~0x15)) = 0 ] || return 0
-	[ "$v" = 0 ] || echo "  -> normal with the laser off and no light on the fibre"
+	[ $((v & 5)) != 5 ] || echo "  -> our laser is off$([ "$LASER" = 0 ] || echo ", or does not work")"
+	[ $((v & 16)) = 0 ] || echo "  -> no light from the OLT, or too little"
+}
+dbm() { awk -v n="$1" 'BEGIN { if (n + 0 > 0) printf "%.2f dBm", 10 * log(n / 1000000) / log(10); else printf "?" }'; }
+# PLOAM message types as names (G.984.3, 9.2.3.1); the driver keeps one bit for each.
+types() {
+	local v=$(($1)) i=0 n out=
+	for n in - Upstream_Overhead - Assign_ONU-ID Ranging_Time Deactivate_ONU-ID Disable_Serial_Number - \
+		Encrypted_Port-ID Request_Password Assign_Alloc-ID No_Message POPUP Request_Key Configure_Port-ID \
+		PEE CPL PST BER_Interval Key_Switching_Time Extended_Burst_Length PON-ID Swift_POPUP \
+		Ranging_Adjustment Sleep_Allow; do
+		[ $(((v >> i) & 1)) = 0 ] || out="$out $n"
+		i=$((i + 1))
+	done
+	echo "  message types so far:${out:- none}"
+}
+# What the OLT asks of new ONUs. The same for all of them.
+discovery() {
+	local t n c g
+	[ -r $DEV/gpon_discovery ] || return 0
+	while read -r t n c; do
+		n=${n#count=} c=${c#content=}
+		[ "$n" != 0 ] || { echo "  $t: not received"; continue; }
+		b() { printf '%d' "0x$(echo "$c" | cut -c$(($1 * 2 + 1))-$(($1 * 2 + 2)))"; }
+		if [ "$t" = type=0x01 ]; then
+			g=$(b 7)
+			echo "  Upstream_Overhead ($n times): guard=$(b 0) bits, preamble type 1=$(b 1) type 2=$(b 2) bits, pattern=0x$(echo "$c" | cut -c7-8), delimiter=0x$(echo "$c" | cut -c9-14), pre-assigned delay=$([ $((g & 32)) = 0 ] && echo no || echo $(($(b 8) * 256 + $(b 9)))), extra SN bursts=$(((g >> 2) & 3)), power=$((g & 3)) raw=$c"
+		else
+			echo "  Extended_Burst_Length ($n times): preamble type 3 in O3/O4=$(b 0) O5=$(b 1) bytes raw=$c"
+		fi
+	done < $DEV/gpon_discovery
 }
 diff() { case "$1$2" in *[!0-9]*|'') echo "?" ;; *) echo $(($2 - $1)) ;; esac; }
 
@@ -91,11 +127,18 @@ report() {
 	0)	echo "  -> no PLOAM message: the MAC receives nothing it understands" ;;
 	*)	echo "  -> the MAC receives the OLT" ;;
 	esac
+	types "$(field "$PLOAM" types)"
+	discovery
+	[ "$(field "$BIP" active)" != 0 ] || echo "  bit errors are only counted in O5: +0 says nothing here"
 
 	echo "== S5 link since boot"
-	echo "  ready: $(echo "$KLOG" | grep -c 'xPON PHY ready') times, watchdog restarts: $(echo "$KLOG" | grep -c 'restarting PON (restart'), PHY interrupts: $PHY_IRQ"
+	echo "  receiver: $(val $PHY/rx_link)"
+	log 'xPON PHY (ready|lost synchronization)|digital PHY link' 10
+	echo "  watchdog restarts: $(echo "$KLOG" | grep -c 'restarting PON (restart'), PHY interrupts: $PHY_IRQ"
 
 	echo "== S6 laser"
+	LASER=$(field "$(cat /sys/kernel/debug/*-0070/diag 2>/dev/null | grep '^ready')" tx_enabled)
+	echo "  light from the OLT: $(dbm "$(omcictl status 2>/dev/null | sed -n 's/^bosa-rx-power-nw: *//p')")"
 	for f in /sys/kernel/debug/*-0070/diag; do
 		[ -r "$f" ] || continue
 		# not the raw lines: some of them follow from the calibration
@@ -103,6 +146,10 @@ report() {
 		alarms "$(sed -n 's/^alarm: *\(0x[0-9a-f]*\).*/\1/p' "$f")"
 	done
 	log 'GPON (fail-closed|listens only|held in O7)'
+	log 'transmitter (stays )?off'
+	log 'GPON (PHY )?(overhead|extended preamble)' 4
+	log '0x0408' 2
+	[ ! -s /etc/gpon/extended-burst-tries ] || echo "  starts with extended bursts that did not live long: $(cat /etc/gpon/extended-burst-tries)"
 
 	echo "== S7 registration and OMCI"
 	omcictl status 2>/dev/null | sed '/^$/,$d; s/^/  /'
@@ -110,6 +157,7 @@ report() {
 	echo "  frames dropped by the OLT's rules: $(val $DEV/gpon_omci_drops)"
 
 	echo "== S10 traffic"
+	[ "$(link /sys/class/net/eth1)" = 1 ] || echo "  eth1 has no carrier before O5 and OMCI are done: normal for a VLAN or PPPoE interface on it"
 	for d in /sys/bus/platform/devices/1fb50000.*/net/* /sys/class/net/pppoe-*; do
 		[ -d "$d/statistics" ] || continue
 		echo "  ${d##*/}: carrier=$(link "$d") rx=$(val "$d/statistics/rx_packets") tx=$(val "$d/statistics/tx_packets") rx_errors=$(val "$d/statistics/rx_errors") rx_dropped=$(val "$d/statistics/rx_dropped") tx_dropped=$(val "$d/statistics/tx_dropped")"

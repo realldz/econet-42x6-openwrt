@@ -122,6 +122,30 @@ def service(c):
 JOIN = """ucode -l rtnl -e 'let r = rtnl.request(rtnl.const.%s, rtnl.const.NLM_F_REQUEST | rtnl.const.NLM_F_ACK%s, { family: 2, dev: "eth1", local: "239.0.0.%d", address: "239.0.0.%d", prefixlen: 32, flags: 0x400 }); print(rtnl.error() || "JOI" + "NED", "\\n")'"""
 
 
+def kit(c):
+    """gpon-test as an owner would use it: receiver, power meter, register, laser on, service, fibre."""
+    v = c.vm(c.flash()); o = v.olt
+    def run(what, t=60, *answers):
+        r = v.sh("gpon-test " + "\n".join((what, *answers)), t); c.ok("[TIMEOUT]" not in r, f"{what}: no end"); return r
+    def dark(what):
+        time.sleep(3); n = len(o.ploamu); time.sleep(2)
+        c.ok(len(o.ploamu) == n and v.state() == "7", f"still sends after {what}"); c.ok(v.val("uci get gpon.main.mode") == "listen", f"mode after {what}")
+    YES = "I MAY SEND ON THIS OLT", "YES"
+    try:
+        r = run("tx 60", 30, *YES); c.ok("STOP" in r and not o.ploamu, "tx without the stages before it: " + r[-200:]); v.sh("")
+        r = run("check"); c.ok("FAIL" not in r and "STOP" not in r, "check: " + r[-600:])
+        r = run("rx 15"); c.ok("PLOAM messages" in r and "FAIL" not in r, "rx: " + r[-600:])
+        r = run("meter", 30, *["LO"] * 5); c.ok("dark in all" in r, "meter: " + r[-300:])
+        r = run("register", 60, "YES"); c.ok("can be read" in r, "register: " + r[-300:]); c.ok(not o.ploamu, "something was sent before tx")
+        r = run("tx 60", 20, "no"); c.ok("not confirmed" in r and not o.ploamu, "sent without a yes"); v.sh("")
+        r = run("tx 60", 130, *YES); c.need("O5 reached" in r and "FAIL" not in r, "tx: " + r[-700:]); c.ok(o.ploamu, "nothing was sent: this proves nothing"); dark("tx")
+        r = run("tx 600", 1, *YES); time.sleep(6); os.write(v.m, b"\x03"); time.sleep(8); dark("Ctrl-C")
+        r = v.sh("gpon-test reboot; gpon-test export", 60); c.ok("gpon-test-result.tar.gz" in r, "export: " + r[-300:])
+        r = v.sh("tar -xzOf /tmp/gpon-test-result.tar.gz", 30); c.ok("O5 reached" in r and "== S4" in r, "the archive is not complete")
+        c.ok(not re.search(r"SIMX00C0FFEE|c0ffee|53494d58|02:00:00:42", r, re.I), "the archive names the unit"); c.healthy(v)
+    finally: v.stop()
+
+
 def tv(c):
     """IPTV: only groups that the OLT allows and somebody watches come in, with the tag it wants."""
     def join(n): return v.sh(JOIN % ("RTM_NEWADDR", " | rtnl.const.NLM_F_CREATE", n, n))
@@ -406,7 +430,7 @@ def backup(c):
     c.ok(not written(d, start) - set(DATA), "something was written")
 
 
-ALL = [settled, service, tv, limit, host, hang, firstboot, noubi, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram, backup] if a.ram else [])
+ALL = [settled, service, kit, tv, limit, host, hang, firstboot, noubi, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram, backup] if a.ram else [])
 
 
 def main():

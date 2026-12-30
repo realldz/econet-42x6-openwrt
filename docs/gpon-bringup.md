@@ -42,6 +42,8 @@ any option.
 * An optical power meter for steps S4 and S6, and an attenuator if you test without the
   splitters of a real network.
 * Never look into the fibre or the connector.
+* `gpon-test` runs most of these steps for you, see
+  [gpon-silicon-test.md](gpon-silicon-test.md).
 * Do not read these registers by hand: `0x1faf0408`, `0x1faf040c`, `0x1faf05e0`,
   `0x1fb64308`. Reading the first ones has hung this SoC, and it takes a power
   cycle to get it back.
@@ -64,17 +66,17 @@ Stop at the first step that does not give the expected result, and keep the repo
 | S6 | power meter, no OLT | measure in `off`, `listen`, and `on` without an OLT | no light at all: without Upstream_Overhead an ONU must not send | do not connect this unit to a network |
 | S7 | `on`, a test OLT | `gpon-report` | `state: 5` within seconds | note the state it stays in, then `gpon_vendor_overhead` |
 | S8 | `on`, O5 | pull the fibre 100 times; cut the power under traffic | back in O5 each time without help; the OLT sees a dying gasp | report with the kernel log |
-| S9 | console and reset at hand | only if S7 fails in O3: `en7523_allow_ext_preamble=1` | either O5 or a hang | leave it off |
+| S9 | console and reset at hand, **before S7** if the OLT sends message 0x14 | `gpon-test register`, laser off | a value, or a hang | `uci set gpon.main.extended_burst=0`; then expect to stay in O3 with such an OLT |
 | S10 | `on`, your operator | OMCI, PPPoE, throughput | traffic in both directions for a day | `omcictl mib list`, report |
 
 You may say "it receives the OLT" after S4, "it registers" after S7 and "it gives
 Internet access" after S10. Not before.
 
-Options for S5, S7 and S9 are module parameters. To set one for a test:
+Options for S5 and S7 are module parameters. To set one for a test:
 
 ```
 /etc/init.d/gpon stop
-rmmod phy-airoha-xpon; insmod phy-airoha-xpon en7523_pma_ncpo=0   # S5, S9
+rmmod phy-airoha-xpon; insmod phy-airoha-xpon en7523_pma_ncpo=0   # S5
 insmod airoha-xpon                                                # S5, laser off
 insmod airoha-xpon gpon_listen_only=0 gpon_vendor_overhead=1      # S7, LASER ON
 ```
@@ -99,7 +101,12 @@ power meter confirms:
 * bit 0 or 1 of `pma_int` is set: an oscillator is at its limit;
 * `ctrl0` or `serdes0` differ from the values above: the setup of the PMA did not arrive.
 
-The optical front end reports `alarm: 0x0015` then: transmit power, bias current and receive power are
+With a fibre (preview 3, Winbond 128 MiB, EN7571 revision 2) it was `sta1=0x02180000`, ready, no loss,
+-23.9 dBm and `alarm: 0x0005`: only transmit power and bias are low, because the laser is off. Six
+messages every ten seconds, types 0x01 and 0x14, are an OLT looking for new ONUs.
+`eth1` and every VLAN or PPPoE interface on it have no carrier until O5: in `listen` that is no fault.
+
+Without one, the optical front end reports `alarm: 0x0015`: transmit power, bias current and receive power are
 low, because the laser is off and there is no light. A receive power of `0x0001` (-40 dBm) is the
 bottom of the scale, not a measurement. Any other bit is worth a report.
 
@@ -140,11 +147,16 @@ board. `auto` switches vendor quirks on when the OLT names its vendor.
 
 ## 6. Open points
 
-* Whether the receiver locks with the vendor's oscillator values (S4, S5). The
+* The receiver locks with the vendor's oscillator values (one board, preview 3). The
   other EN7523 board does **not** lock with them, which is why they depend on
-  `airoha,pma-ncpo` in the device tree.
-* When exactly `0x0408` hangs the SoC. The driver does not touch it unless told to;
-  the other board reaches O5 without it.
+  `airoha,pma-ncpo` in the device tree. How it does over days is open (S5).
+* When exactly `0x0408` hangs the SoC. An earlier version of this page said that the
+  other board reaches O5 without it. **That was wrong.** Its logs show the opposite:
+  with an OLT that sends Extended_Burst_Length it stayed in O3 (84 messages
+  received, never an ONU-ID) until the driver wrote the register, and reached O5
+  the first time it did. That write came after PHY_READY. So with mode `on` the
+  service now allows it, the driver waits for PHY_READY, and after two starts that end
+  within two minutes the service leaves it alone. Mode `listen` never touches it.
 * The polarity of TX_DISABLE on GPIO 16 comes from the vendor firmware and is
   confirmed by S6 only.
 * Stopping the MPI around a MAC reset follows the vendor firmware. The done bits

@@ -71,12 +71,12 @@ moved to **route A**: the xPON stack is a normal kernel patch series
 `openwrt/pon/buildroot-patches/0007-*` (applied only with `--with-pon`) and
 described by the board device tree. The last run on hardware (`img61`) went from O1
 to O2 with fibre and received nothing. Since then the sources, the series of the
-GW040-NS and the `970-*` patches came in, and the stack passes its whole life in
-simulation. Evidence: [pon-port.md](pon-port.md) sections 15-22.
+GW040-NS and the `970-*` patches came in, the stack passes its whole life in
+simulation, and a board with research preview 3 receives its OLT. Evidence: [pon-port.md](pon-port.md) sections 15-22.
 
 **Steps**
 
-Steps S1 to S10 of [gpon-bringup.md](gpon-bringup.md), in that order: receiver with
+The stages of [gpon-silicon-test.md](gpon-silicon-test.md), in that order: receiver with
 the laser off, laser without a network, a test OLT, then the operator.
 
 **Acceptance test.** Unchanged: the kernel reports O5 with OMCI up, the OLT

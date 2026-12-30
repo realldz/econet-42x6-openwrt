@@ -16,7 +16,7 @@ milestone is only "done" when its stated acceptance test passes.
 | **M1** | Boot to userspace over RAM | shell on the console, `/proc/mtd` lists the partitions, 512 MiB reported | **done** |
 | **M2** | Bring-up outside PON | SPI-NAND + BMT, 4x GbE switch, PCIe MT7916, LEDs/buttons, `data` overlay. "LAN up, Wi-Fi up, reboot keeps config" | **done** |
 | **M3** | Optical | `en7571` probes, hwmon exposes bias/temperature, `tx_enabled=1` | **done** `[hardware]`: `en7571` probes on `i2c0` at `0x70`, DDMI temperature/voltage read and match stock, BOB loads (see [pon-port.md](pon-port.md) section 14) |
-| **M4** | GPON O5 + OMCI | `GPON netdev link ready: O5=1 OMCI=1`, OLT accepts the ONU, OMCI MIB replies | **in progress** `[hardware]`: route-A stack builds clean (7 modules, autoloaded, self-loading), xPON probes on the board, OMCI userspace answers (`compatible: true`); GPON reaches O1->O2 with fibre but downstream never resolves -- MAC IRQs quiet, OMCI counters zero ([pon-port.md](pon-port.md) sections 15-21) |
+| **M4** | GPON O5 + OMCI | `GPON netdev link ready: O5=1 OMCI=1`, OLT accepts the ONU, OMCI MIB replies | **in progress** `[hardware]`: route-A stack builds clean (7 modules, autoloaded, self-loading), xPON probes on the board, OMCI userspace answers (`compatible: true`); with the `970` series the downstream works on one board (PHY ready, PLOAM messages, none lost, laser off: [EVIDENCE](research/EVIDENCE.md)); O3 to O5 not tried |
 
 ## Published images and the package repository
 
@@ -229,9 +229,9 @@ each cost a boot to learn. Full story: [pon-port.md](pon-port.md) sections
 
 ## Still broken or open
 
-* **GPON on real hardware (M4).** The last run on the board stayed in O2. The causes
-  found since are fixed in the series but not confirmed: steps S1 to S10 of
-  [gpon-bringup.md](gpon-bringup.md). `[not verified]`
+* **GPON on real hardware (M4).** Reception works on one board with the laser off
+  `[hardware]`. Sending, O3 to O5, OMCI and traffic have not been tried on it:
+  [gpon-silicon-test.md](gpon-silicon-test.md). `[not verified]`
 * **Real per-unit RF calibration.** Wi-Fi runs on the default blob, so the
   calibration is generic rather than the unit's own. The MAC is stable, but it is
   not read from the factory block. `[not verified]`
