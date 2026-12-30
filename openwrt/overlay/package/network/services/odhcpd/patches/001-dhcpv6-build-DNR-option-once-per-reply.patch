@@ -1,0 +1,39 @@
+From d9dd1aa8a754e434cda67ce6bf6f09d0869ecb08 Mon Sep 17 00:00:00 2001
+From: Maxim Menshikov <maxim.menshikov@interpretica.io>
+Date: Wed, 2 Dec 2026 19:09:59 +0000
+Subject: [PATCH] dhcpv6: build DNR option once per reply
+
+A client can list option 144 more than once in its ORO. odhcpd rebuilds
+the DNR records each time without resetting dnrs_len, so each alloca()
+reserves a larger buffer. These allocations can exhaust the stack and
+crash odhcpd.
+
+If odhcpd sends a reply, it contains dnrs_len bytes although only one
+set of DNR records was written. The remaining bytes expose uninitialised
+stack data. DNR must be configured on the interface. No authentication
+is required.
+
+Build the records only for the first occurrence of option 144.
+
+Co-developed-by: Midair <assistant@midair.dev>
+Signed-off-by: Maxim Menshikov <maxim.menshikov@interpretica.io>
+---
+ src/dhcpv6.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/dhcpv6.c b/src/dhcpv6.c
+index f8e421f..d2b9a3b 100644
+--- a/src/dhcpv6.c
++++ b/src/dhcpv6.c
+@@ -614,6 +614,8 @@ static void handle_client_request(void *addr, void *data, size_t len,
+ 			break;
+ 
+ 		case DHCPV6_OPT_DNR:
++			if (dnrs) break;
++
+ 			for (size_t j = 0; j < iface->dnr_cnt; j++) {
+ 				struct dnr_options *dnr = &iface->dnr[j];
+ 
+-- 
+2.47.3
+
