@@ -731,6 +731,10 @@ if [ -d "$BIN" ]; then
 		ls -l "$BIN"/openwrt-imagebuilder-*.tar.zst 2>/dev/null \
 			|| echo "    (no Image Builder tarball found -- check CONFIG_IB)"
 	fi
+	# No image with a package that has a known hole (docs/security-2026-12.md).
+	for m in "$BIN"/*.manifest; do
+		[ ! -s "$m" ] || "$REPO/scripts/check-security.sh" "$m"
+	done
 else
 	echo "!! $BIN does not exist -- the build did not produce target output" >&2
 	exit 1
