@@ -560,6 +560,56 @@ esac""")
           rc == 1 and "insmod airoha-xpon gpon_listen_only=1 failed" in out
           and params[1].read_text().strip() == "0" and not (root / "etc/gpon/test/register.try").exists(), out)
 
+    # 10. Ring-buffer wrap: old lines dropped, anchor evicted, fresh HW(0x0005beef) STILL detected
+    reg_setup(stale_hw=True)
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+cat > {root}/klog <<'EOK'
+[    9.000001] noise-after-wrap
+[   10.000002] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x0005beef)
+EOK
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register survives dmesg ring-buffer wrap", rc == 0 and "0x0005beef" in out and "PASS" in out, out)
+
+    # 11. Same-microsecond concurrent logging: old HW(0x0000cafe) at 5.000001 ignored, new HW(0x00051234) at 5.000001 accepted
+    reg_setup(stale_hw=False)
+    (root / "klog").write_text(
+        "[    5.000001] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x0000cafe)\n"
+    )
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+echo "[    5.000001] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00051234)" >> {root}/klog
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register handles same-microsecond concurrent logging",
+          rc == 0 and "0x00051234" in out and "0x0000cafe" not in out, out)
+
+    # 12. Truncated dmesg with no new HW line still rejects cleanly (UNKNOWN)
+    reg_setup(stale_hw=True)
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+echo "[   12.000000] unrelated noise only" > {root}/klog
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register handles truncated dmesg without false PASS",
+          "UNKNOWN" in out and "0x0000cafe" not in out and not (root / "etc/gpon/test/register.ok").exists(), out)
+
+    # 13. Same-microsecond truncation (only unrelated line after wrap) with stale HW line absent -> UNKNOWN
+    reg_setup(stale_hw=False)
+    (root / "klog").write_text("[10000.000001] old line\n")
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+echo "[10000.000002] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00059999)" >> {root}/klog
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register integer usec comparison works at large uptime",
+          rc == 0 and "0x00059999" in out, out)
+
 
 with tempfile.TemporaryDirectory(prefix="gpon-service-") as tmp:
     board = Board(pathlib.Path(tmp).resolve())

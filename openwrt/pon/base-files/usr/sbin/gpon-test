@@ -237,8 +237,53 @@ register_note() {
 	sync
 }
 
+dmesg_anchor() {
+	# Print "SEC USEC<TAB>LINE" for the last timestamped line, or empty if none.
+	dmesg 2>/dev/null | awk '
+	/^\[[ ]*[0-9]+\.[0-9]+\]/ {
+		t = $0
+		sub(/^\[[ ]*/, "", t)
+		sub(/\].*$/, "", t)
+		split(t, a, ".")
+		s = a[1] + 0; u = substr(a[2] "000000", 1, 6) + 0
+		last_s = s; last_u = u; last_l = $0; found = 1
+	}
+	END { if (found) printf "%d %d\t%s\n", last_s, last_u, last_l }'
+}
+
+dmesg_since() {
+	# Emit only lines strictly newer than anchor (SEC USEC, LINE), using
+	# integer (sec, usec) comparison so ring-buffer wrap, truncation, and
+	# concurrent same-microsecond logging neither drop new lines nor replay old ones.
+	awk -v s0="$1" -v u0="$2" -v l0="$3" -v has="$4" '
+	function parse_ts(line,    t, a) {
+		if (line ~ /^\[[ ]*[0-9]+\.[0-9]+\]/) {
+			t = line
+			sub(/^\[[ ]*/, "", t)
+			sub(/\].*$/, "", t)
+			split(t, a, ".")
+			ts_s = a[1] + 0
+			ts_u = substr(a[2] "000000", 1, 6) + 0
+			return 1
+		}
+		return 0
+	}
+	{
+		if (has != 1) { print; next }
+		if (!parse_ts($0)) { if (after) print; next }
+		if (ts_s > s0 + 0 || (ts_s == s0 + 0 && ts_u > u0 + 0)) {
+			after = 1; print; next
+		}
+		if (ts_s == s0 + 0 && ts_u == u0 + 0) {
+			if (seen_l0) { after = 1; print }
+			else if ($0 == l0) { seen_l0 = 1 }
+			next
+		}
+	}'
+}
+
 register() {
-	local r bid prev_img prev_bid prev_stage mark newlog i=0 tx_ok reason
+	local r bid prev_img prev_bid prev_stage anchor a_s=0 a_u=0 a_l="" a_has=0 newlog i=0 tx_ok reason
 	need rx
 	say "== register"
 	[ -w $PAR ] || stop "no such parameter"
@@ -280,7 +325,13 @@ register() {
 		reg_cleanup
 		stop "could not unload airoha-xpon before register test"
 	fi
-	mark=$(dmesg | wc -l)
+	anchor=$(dmesg_anchor)
+	if [ -n "$anchor" ]; then
+		a_s=$(printf '%s\n' "$anchor" | awk -F'\t' '{split($1,a," "); print a[1]}')
+		a_u=$(printf '%s\n' "$anchor" | awk -F'\t' '{split($1,a," "); print a[2]}')
+		a_l=$(printf '%s\n' "$anchor" | cut -f2-)
+		a_has=1
+	fi
 	register_note "$bid" mmio
 	echo 1 > $PAR
 	if ! insmod airoha-xpon gpon_listen_only=1; then
@@ -294,7 +345,7 @@ register() {
 		return
 	fi
 	while [ $i -lt "$REG_TIMEOUT" ]; do
-		newlog=$(dmesg | tail -n +"$((mark + 1))")
+		newlog=$(dmesg 2>/dev/null | dmesg_since "$a_s" "$a_u" "$a_l" "$a_has")
 		r=$(echo "$newlog" | sed -n 's/.*xPON PHY ready: .*HW(\(0x[0-9a-f]*\)).*/\1/p' | tail -n 1)
 		[ -n "$r" ] && break
 		reason=$(echo "$newlog" | sed -n 's/.*xPON PHY ready: .*SKIPPED(\([^)]*\)).*/\1/p' | tail -n 1)
