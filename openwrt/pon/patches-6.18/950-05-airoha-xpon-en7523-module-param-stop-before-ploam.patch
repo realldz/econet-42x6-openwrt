@@ -1,3 +1,8 @@
+Origin: realldz/econet-42x6-openwrt main (default changed from true to false here; superseded by gpon_listen_only in 970-30)
+License: GPL-2.0-only
+Errata: The historical comment inside the diff body says 'Default 1 (SAFE)' while the code sets xpon_stop_before_ploam = false (0). Kept intact to preserve context for 970-11/970-30.
+Provenance-Note: Original author sign-off not present in source patch; no Signed-off-by fabricated.
+---
 diff -u -r a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
 --- a/drivers/net/ethernet/airoha/airoha_xpon.c	2026-10-12 07:26:21.984073585 +0000
 +++ b/drivers/net/ethernet/airoha/airoha_xpon.c	2026-10-12 07:26:22.077523777 +0000

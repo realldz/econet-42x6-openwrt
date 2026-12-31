@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:35:00 +0700
+Subject: [PATCH 47/47] phy: airoha: xpon: re-check PHY_READY before 0x0408
+ and correct register comments
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Both stock EN7523 drivers (vGP-42X6V1 and GW040-NS) decode 0x021c, 0x0408,
+0x040c and 0x05e0; the older comments calling them "not decoded" or placing
+XPON_TRANS_STATUS (0x05e0) inside the 0x040x block were incorrect.
+
+On EN7523, airoha_xpon_phy_write_ext_preamble_locked() and
+airoha_xpon_phy_read_ext_preamble_locked() ran dev_info() on the first access
+after checking PHY_READY; on a serial console that adds milliseconds during
+which LOS can clear PHY_READY. Re-check PHY_READY and FW_READY immediately
+before accessing 0x1faf0408. Note that no software check or timeout can make
+the bus access atomic against an asynchronous LOS glitch or recover a
+synchronous interconnect stall (no hardware watchdog driver is enabled on
+vGP-42X6V1).
+
+Also update the EN7523 guard comments and debug message for 0x021c, 0x040c
+and 0x05e0 to reflect that they exist in stock firmware and remain guarded
+only pending board-specific silicon validation.
+
+Origin: Antigravity independent audit of vGP-42X6V1 Preview 4
+License: GPL-2.0-only
+Provenance-Note: No Signed-off-by added by automation; author confirmation required.
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 47 +++++++++++++++++++++-------
+ 1 file changed, 36 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 468ca44..7c2a9d1 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -504,6 +504,21 @@ static bool airoha_xpon_phy_write_ext_preamble_locked(
+ 		mb();
+ 	}
+ 
++	/*
++	 * Re-check right before 0x0408 because UART logging above takes
++	 * milliseconds during which LOS can drop PHY_READY. This shrinks the
++	 * window but cannot prevent an asynchronous LOS glitch or recover a
++	 * synchronous bus hang (vGP-42X6V1 has no active hardware WDT).
++	 */
++	if (priv->soc->no_ext_preamble_reg &&
++	    (!airoha_xpon_phy_ready(priv) || !airoha_xpon_phy_fw_ready(priv))) {
++		if (readback_out)
++			*readback_out = 0;
++		if (reason_out)
++			*reason_out = "receiver-lost-before-mmio";
++		return false;
++	}
++
+ 	airoha_xpon_phy_rmw(priv, XPON_GPON_EXT_PREAMBLE, mask, val);
+ 	rb = airoha_xpon_phy_read(priv, XPON_GPON_EXT_PREAMBLE);
+ 
+@@ -546,6 +559,15 @@ static bool airoha_xpon_phy_read_ext_preamble_locked(
+ 		mb();
+ 	}
+ 
++	if (priv->soc->no_ext_preamble_reg &&
++	    (!airoha_xpon_phy_ready(priv) || !airoha_xpon_phy_fw_ready(priv))) {
++		if (val_out)
++			*val_out = 0;
++		if (reason_out)
++			*reason_out = "receiver-lost-before-mmio";
++		return false;
++	}
++
+ 	rb = airoha_xpon_phy_read(priv, XPON_GPON_EXT_PREAMBLE);
+ 
+ 	if (first_en7523) {
+@@ -589,17 +611,17 @@ static u32 airoha_xpon_phy_rx_sync(struct airoha_xpon_phy *priv)
+ static bool airoha_xpon_phy_los(struct airoha_xpon_phy *priv)
+ {
+ 	/*
+-	 * EN7523 does not decode the legacy GPON register group: an access to
+-	 * that block stalls the bus with no timeout and takes the whole SoC
+-	 * down (no console, no LAN) - the same failure mode already worked
+-	 * around for the FEC status registers, see
+-	 * airoha_xpon_phy_get_gpon_fec_status().  XPON_TRANS_STATUS lives in
+-	 * that block, and it only bites once the PHY has locked to a
+-	 * downstream signal: that is why booting with the fibre connected hung
+-	 * with no console output at all, while a boot without light survived.
++	 * XPON_TRANS_STATUS lives at 0x05e0 (not inside the 0x040x block) and
++	 * is read by both stock vGP-42X6V1 and GW040-NS drivers. However, an
++	 * older vGP-42X6V1 kernel hung once the PHY locked to a downstream
++	 * signal, and stock vGP uses inverted polarity between
++	 * phy_los_status() and los_status_read_proc(). Keep 0x05e0 bypassed on
++	 * EN7523 until its safe-access preconditions and polarity are
++	 * verified on vGP-42X6V1 silicon.
++	 *
+ 	 * XPON_PHYSTA1_READY already encodes "downstream signal usable"
+-	 * (sta1=0x01180000 with light vs 0x01080000 without), so derive LOS
+-	 * from it and never touch the stalling block on this SoC.
++	 * (sta1=0x01180000/0x02180000 with light vs 0x01080000 without), so
++	 * derive LOS from it on this SoC.
+ 	 */
+ 	if (priv->soc->no_fec_status_reg)
+ 		return !airoha_xpon_phy_ready(priv);
+@@ -881,8 +905,8 @@ int airoha_xpon_phy_get_gpon_fec_status(struct phy *phy,
+ 	 * which is why opening the LuCI OMCI page used to hang the board.
+ 	 */
+ 	if (priv->soc->no_fec_status_reg) {
+ 		dev_dbg_once(priv->dev,
+-			     "EN7523: skip FEC 0x021c/0x040c read (registers not decoded)\n");
++			     "EN7523: skip FEC 0x021c/0x040c read (guarded pending silicon verification)\n");
+ 		return -EOPNOTSUPP;
+ 	}
+ 	*downstream = airoha_xpon_phy_read(priv, XPON_RX_FEC_STATUS) &

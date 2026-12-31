@@ -823,19 +823,22 @@ PON bring-up on this SoC can stall the bus with no timeout -- no console, no
 LAN, only a power cycle recovers. Three guards keep experiments survivable,
 all `[hardware]`:
 
-* **`xpon_stop_before_ploam`** (`950-05`): module parameter, default 1
-  (safe). Every boot completes normally even after a hung experiment; flip it
-  at runtime (`echo 0 > .../parameters/xpon_stop_before_ploam`, reload the
-  module) to run one experiment without reflashing.
-* **Undecoded-register guards** (`950-02`, `950-03`): `0x0408`
-  (`XPON_GPON_EXT_PREAMBLE`) is not decoded on EN7523 -- *any* access, read
-  or write, takes the SoC down, which is why booting with fibre connected
-  hung while a dark boot survived. (Later finding: the register exists. A
-  GW040-NS writes it after PHY_READY and needs it for O5, see
-  [gpon-bringup.md](gpon-bringup.md), section 6.) Writes are skipped, reads return 0. The
-  TX FEC status registers (`0x021c`/`0x040c`) sit in the same undecoded block
-  and report `-EOPNOTSUPP` instead; that path is reached from OMCI telemetry,
-  which is why opening the LuCI OMCI page used to hang the board.
+* **`xpon_stop_before_ploam`** (`950-05`): module parameter (historical
+  comment inside `950-05` said default 1, while the code in this series sets
+  `xpon_stop_before_ploam = false` / `0`, later replaced by
+  `gpon_listen_only=1` in `970-30`).
+* **Register guards** (`950-02`, `950-03`, updated by `950-22`, `970-46`,
+  `970-47`): **correction** -- both stock vGP-42X6V1 and GW040-NS drivers
+  decode `0x021c`, `0x0408`, `0x040c`, and `0x05e0` (12 references each). An
+  earlier access to `0x0408`/`0x040c` hung the SoC because preconditions were
+  not satisfied (state-dependent bus stall). On GW040-NS silicon, `0x0408`
+  works after `PHY_READY` + `FW_READY` + `CTRL1=0` + `SSR3=GPON` + `IOMUX3=PON`
+  and is required for O5 when the OLT sends `Extended_Burst_Length`. On
+  vGP-42X6V1, `0x0408` stays off by default (`en7523_allow_ext_preamble=0`),
+  re-checks `PHY_READY`/`FW_READY` immediately before access (`970-47`), and
+  remains `UNKNOWN` on silicon until tested with `gpon-test register`. The FEC
+  status registers (`0x021c`/`0x040c`) remain guarded (`-EOPNOTSUPP`) pending
+  silicon verification.
 * **Disable-path breadcrumbs** (`950-07`) plus a `restart_work` guard
   (`950-06`): timestamped markers through `gpon_disable()` that exonerated
   the teardown path during the hang hunt (section 19).
@@ -845,14 +848,16 @@ all `[hardware]`:
 With light on the fibre for the first time: RX power around -24 dBm at the
 BOSA, temperature/voltage readings sane, laser dark as designed. But booting
 with the fibre connected hung with no console output, while a dark boot
-survived -- the same signature as the `0x0408` stall, in a new place:
-`XPON_TRANS_STATUS` lives in the same undecoded `0x040x` block and is read
-from the LOS path once the PHY locks to downstream.
+survived. **Correction:** `XPON_TRANS_STATUS` is at **`0x05e0`**, not inside
+the `0x040x` block, and both stock vGP-42X6V1 and GW040-NS drivers read it
+(`phy_los_status()`). Stock vGP also inverts bit 0 between
+`phy_los_status()` and `los_status_read_proc()`.
 
 Patch `950-08` derives LOS from `XPON_PHYSTA1_READY` instead (`sta1`
-`0x01180000` with light vs `0x01080000` without -- the READY bit already
-encodes "downstream usable") and never touches the stalling block. Image
-`img61` (sha256 `e0eafe39b21a39407ead52e1cb8e6abd2926b4e04ec3d0c1b50c97b40f6824fc`)
+`0x01180000`/`0x02180000` with light vs `0x01080000` without -- the READY bit
+already encodes "downstream usable") and keeps `0x05e0` bypassed on EN7523
+until its safe-access preconditions and polarity are verified on vGP-42X6V1
+silicon. Image `img61` (sha256 `e0eafe39b21a39407ead52e1cb8e6abd2926b4e04ec3d0c1b50c97b40f6824fc`)
 **boots with the fibre connected**: `xPON PHY ready (ready=1 los=0)`, `GPON
 probe complete`, SSH answers, and with the safe default lifted the FSM runs
 `O1-initial -> O2-standby` (`state = discovery`) `[hardware]`.

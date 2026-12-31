@@ -17,6 +17,9 @@ Fix both: select SSR3[14:13] = 0x0 (GPON/xPON mode), release XSI bits (7..8)
 and XPON_MAC_RST (RST_CTRL1 bit 31) via RMW without touching XPON_PHY_RST, and
 log BEFORE/AFTER SCU state plus GPON_DBG_RX_GTC_CNT (0x308).
 
+Origin: realldz/econet-42x6-openwrt main (adapted for GPON SSR3/reset order)
+License: GPL-2.0-only
+Provenance-Note: Original upstream PR author sign-off not present in commit history; no Signed-off-by fabricated.
 ---
 --- a/drivers/net/ethernet/airoha/airoha_xpon.h
 +++ b/drivers/net/ethernet/airoha/airoha_xpon.h

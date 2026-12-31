@@ -45,8 +45,11 @@ any option.
 * `gpon-test` runs most of these steps for you, see
   [gpon-silicon-test.md](gpon-silicon-test.md).
 * Do not read these registers by hand: `0x1faf0408`, `0x1faf040c`, `0x1faf05e0`,
-  `0x1fb64308`. Reading the first ones has hung this SoC, and it takes a power
-  cycle to get it back.
+  `0x1fb64308`. Reading `0x0408`/`0x040c` before prerequisites are satisfied has
+  hung this SoC (all four — `0x021c`, `0x0408`, `0x040c`, `0x05e0` — exist in both
+  stock vGP-42X6V1 and GW040-NS drivers, so the hang is state-dependent). No
+  hardware watchdog driver is enabled on vGP-42X6V1, so a bus stall requires a
+  power cycle.
 
 `gpon-report` collects everything asked for below. It only reads, and it leaves out
 the serial number, passwords and MAC addresses, so you can attach its output to an
@@ -66,7 +69,7 @@ Stop at the first step that does not give the expected result, and keep the repo
 | S6 | power meter, no OLT | measure in `off`, `listen`, and `on` without an OLT | no light at all: without Upstream_Overhead an ONU must not send | do not connect this unit to a network |
 | S7 | `on`, a test OLT | `gpon-report` | `state: 5` within seconds | note the state it stays in, then `gpon_vendor_overhead` |
 | S8 | `on`, O5 | pull the fibre 100 times; cut the power under traffic | back in O5 each time without help; the OLT sees a dying gasp | report with the kernel log |
-| S9 | console and reset at hand, **before S7** if the OLT sends message 0x14 | `gpon-test register`, laser off | a value, or a hang | `uci set gpon.main.extended_burst=0`; then expect to stay in O3 with such an OLT |
+| S9 | console and reset at hand, **before S7** if the OLT sends message 0x14 | `gpon-test register`, laser off | fresh-run `HW(0x...)` value, `SKIPPED`, timeout, or suspected hang | cross-boot MMIO hang writes `register.hang` and refuses auto-retry; user `uci` config is left unchanged |
 | S10 | `on`, your operator | OMCI, PPPoE, throughput | traffic in both directions for a day | `omcictl mib list`, report |
 
 You may say "it receives the OLT" after S4, "it registers" after S7 and "it gives

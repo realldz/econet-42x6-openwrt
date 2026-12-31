@@ -1,3 +1,7 @@
+Origin: gw040ns-openwrt EN7523 PPE SRAM port series (default off: en7523_hw_offload=0)
+License: GPL-2.0-only
+Provenance-Note: No Signed-off-by added by automation; author confirmation required before upstream submission.
+---
 From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
 Subject: [PATCH] net: airoha: ppe: EN7523: use the SRAM port with the engine on, give the registers back
 

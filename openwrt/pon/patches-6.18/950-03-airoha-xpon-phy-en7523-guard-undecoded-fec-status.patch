@@ -1,3 +1,7 @@
+Origin: realldz/econet-42x6-openwrt main
+License: GPL-2.0-only
+Errata: Both stock vGP-42X6V1 and GW040-NS drivers decode 0x021c and 0x040c; they remain guarded on EN7523 pending board-specific silicon validation (see 970-47; kept intact here to preserve downstream patch context).
+---
 diff -u -r a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
 --- a/drivers/phy/airoha/phy-airoha-xpon.c	2026-10-12 07:26:21.734346889 +0000
 +++ b/drivers/phy/airoha/phy-airoha-xpon.c	2026-10-12 07:26:21.769402500 +0000
