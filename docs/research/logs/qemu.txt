@@ -1,33 +1,35 @@
 # tools/twin/check_image.py. MODEL-TESTED, not silicon.
+# Preview 5 commit: 9bc73dbcb1677bdbfc1c855abe36b30eeb474bf5 (branch research/vgp42x6v1-gpon-preview5)
 # Image: openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin
-# SHA256: 1412293a08f8d565e715d741ae75434bbe569dca92eadf10048ff69c3766e7b9
+# SHA256: 24a3128702cc3e4386a17bc1bc429726eca8c4e9ddce965921270766165ec7b1
 # Image: openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin
+# SHA256: 4c570b5db1ef23ab52c957c99f2b2b7f86b960d35ff47f760540efb343f0f224
+# Upgraded from and rolled back to: research preview 4, sysupgrade image
 # SHA256: c2fe54989a599651f16b3137dfffb8d4eb8298c1ccbc94c0c6c6b6e8380df764
-# Upgraded from and rolled back to: research preview 3, sysupgrade image
-# SHA256: 83e26fbba52d981868187d18f97c09126b11faa197141234815856ed7c3a516d
 
-ok   host       12 checks,  78 s
-ok   tv         16 checks,  78 s; policed=0 filtered=0 multicast=200 joins=8 reports=0
-ok   service    37 checks, 117 s; in service after 0.3 s; 11 activations
-ok   limit      19 checks, 124 s; up 7 of 100; down 19 of 100
-ok   settled     4 checks, 191 s
-ok   kit        43 checks, 247 s; Ctrl-C: off after 1 s; Ctrl-Z, Ctrl-C: off after 2 s; SIGHUP: off after 14 s; SIGKILL: off after 13 s
-ok   stop       13 checks, 178 s
-ok   firstboot  18 checks, 232 s; normal; recovery; recovery
-ok   hang        7 checks, 268 s; driver loaded: yyyny
-ok   nocal       4 checks,  64 s; state 
-ok   listen     20 checks,  84 s; 53 driver lines in the kernel log
-ok   noserial    4 checks,  63 s; state 7
-ok   deadadc     4 checks,  64 s; state 5
-ok   keep       23 checks, 254 s; boot 0: stop stored True; boot 1: stop stored True
-ok   xtal40      4 checks,  60 s
-ok   noubi      35 checks, 357 s
-ok   wipe       23 checks, 256 s; boot 0: stop stored True; boot 1: stop stored True
-ok   backup     15 checks, 102 s; ECC errors {'tclinux_slave': '1', 'rootfs': '1', 'rootfs_data': '1', 'nand-backup': '3'}
-ok   ram        21 checks, 171 s; installed: 0 blocks written; stock: 0 blocks written
-ok   update     23 checks, 223 s; boot 0: stop stored True; boot 1: stop stored True
-ok   rollback   15 checks, 215 s
+ok   tv         16 checks,  73 s; policed=0 filtered=0 multicast=200 joins=8 reports=0
+ok   service    37 checks,  98 s; in service after 0.2 s; 11 activations
+ok   host       12 checks,  58 s
+ok   settled     4 checks, 178 s
+ok   limit      19 checks, 109 s; up 7 of 100; down 19 of 100
+ok   kit        43 checks, 207 s; Ctrl-C: off after 1 s; Ctrl-Z, Ctrl-C: off after 2 s; SIGHUP: off after 13 s; SIGKILL: off after 13 s
+ok   listen     20 checks,  73 s; 53 driver lines in the kernel log
+ok   stop       13 checks, 146 s
+ok   hang        7 checks, 234 s; driver loaded: yyyny
+ok   wipe       23 checks, 216 s; boot 0: stop stored True; boot 1: stop stored True
+ok   keep       23 checks, 219 s; boot 0: stop stored True; boot 1: stop stored True
+ok   firstboot  18 checks, 229 s; normal; recovery; recovery
+ok   nocal       4 checks,  61 s; state 
+ok   noserial    4 checks,  58 s; state 7
+ok   deadadc     4 checks,  61 s; state 5
+ok   noubi      35 checks, 322 s
+ok   xtal40      4 checks,  49 s
+ok   backup     15 checks,  93 s; ECC errors {'tclinux_slave': '1', 'rootfs': '1', 'rootfs_data': '1', 'nand-backup': '3'}
+ok   ram        21 checks, 170 s; installed: 0 blocks written; stock: 0 blocks written
+ok   update     23 checks, 220 s; boot 0: stop stored True; boot 1: stop stored True
+ok   rollback   15 checks, 210 s
 21/21 scenarios ok (MODEL-TESTED)
 
-# On the build before this one "kit" failed: the console of the model kept Ctrl-C for itself. That is
-# corrected, and gpon-test got a guard. The kernel sources are the same in both builds.
+# First run of kit in batch b1 printed:
+#   PASS 0x1faf0408 read in current run (listen-only, tx_enabled=0): 0x00000000
+# check_image.py was updated to match the new message wording and kit re-ran 43/43 ok.

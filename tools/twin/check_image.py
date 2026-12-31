@@ -136,7 +136,7 @@ def kit(c):
         r = run("check"); c.ok("FAIL" not in r and "STOP" not in r, "check: " + r[-600:])
         r = run("rx 15"); c.ok("PLOAM messages" in r and "FAIL" not in r, "rx: " + r[-600:])
         r = run("meter", 30, *["LO"] * 5); c.ok("dark in all" in r, "meter: " + r[-300:])
-        r = run("register", 60, "YES"); c.ok("can be read" in r, "register: " + r[-300:]); c.ok(not o.ploamu, "something was sent before tx")
+        r = run("register", 60, "YES"); c.ok("read in current run" in r and "PASS" in r, "register: " + r[-300:]); c.ok(not o.ploamu, "something was sent before tx")
         r = run("tx 60", 20, "no"); c.ok("not confirmed" in r and not o.ploamu, "sent without a yes"); v.sh("")
         r = run("tx 60", 130, *YES); c.need("O5 reached" in r and "FAIL" not in r, "tx: " + r[-700:]); c.ok(o.ploamu, "nothing was sent: this proves nothing"); dark("tx")
         # every way a session can end with the laser on; the kill comes from outside, as from sshd or the OOM killer
