@@ -7,6 +7,8 @@
 # usage: gpon-test            the stages that cannot send light: check, rx, export
 #        gpon-test check      which board, which image, is everything there; reads only
 #        gpon-test rx [S]     does the receiver work, over S seconds (default 60)
+#        gpon-test nolight    no light: is it the fibre or our driver? Laser off. Also
+#                             runs by itself when rx finds no light
 #        gpon-test meter      write down what an optical power meter says, laser off
 #        gpon-test register   is 0x1faf0408 safe on this board, laser off; may hang it
 #        gpon-test tx [S]     LASER ON for at most S seconds (default 180, at most 600)
@@ -192,6 +194,57 @@ rx() {
 			say "note     this OLT wants extended bursts, tx will need the register of stage 'register'"
 	fi
 	[ $bad = 0 ] && done_ok rx
+	[ "$(field "$l1" ready)" = 1 ] || nolight
+}
+
+light_now() {
+	status bosa-rx-power-nw | awk '$1 + 0 > 0 { printf "%.2f dBm", 10 * log($1 / 1000000) / log(10); f = 1 } END { if (!f) printf "?" }'
+}
+
+# The optical chip is programmed once, when its driver starts. If that goes wrong it
+# looks just like a fibre without light, until the next boot. Tell them apart: program
+# it again, with nobody touching the fibre. The chip starts with the laser off.
+nolight() {
+	local d=/sys/bus/i2c/drivers/en7571 c i=0 l a
+	need check
+	say "== nolight"
+	[ "$(val /sys/module/airoha_xpon/parameters/gpon_listen_only)" = Y ] || stop "only while the port just listens"
+	if [ "$(field "$(val $PHY/rx_link)" ready)" = 1 ]; then
+		pass "the receiver is locked now, $(light_now): nothing to look for"
+		return
+	fi
+	c=$(cd $d 2>/dev/null && ls -d ./*-0070 2>/dev/null)
+	c=${c#./}
+	[ -n "$c" ] || { fail "the driver of the EN7571 is not there"; return; }
+	{ val $PHY/rx_link; light_now; echo; gpon-report 10; } > "$DIR/nolight-before.report" 2>/dev/null
+	say "before   $(light_now), $(val $PHY/rx_link)"
+	echo "Do not touch the fibre now. The laser stays off."
+	/etc/init.d/gpon stop > /dev/null 2>&1
+	if [ -d /sys/module/airoha_xpon ]; then
+		fail "the GPON driver does not unload"
+		return
+	fi
+	echo "$c" > $d/unbind
+	sleep 1
+	echo "$c" > $d/bind
+	/etc/init.d/gpon start > /dev/null 2>&1
+	while [ $i -lt 40 ]; do
+		l=$(val $PHY/rx_link)
+		[ "$(field "$l" ready)" != 1 ] || break
+		sleep 1
+		i=$((i + 1))
+	done
+	sleep 3			# the first power reading
+	say "after    $(light_now), $l"
+	{ echo "$l"; light_now; echo; gpon-report 10; } > "$DIR/nolight-after.report" 2>/dev/null
+	[ "$(field "$(diag | grep '^ready')" tx_enabled)" = 0 ] || fail "transmitter not off, or the EN7571 does not answer"
+	if [ "$(field "$l" ready)" = 1 ]; then
+		fail "the light was there: programming the optical chip again brought it back. That is a fault in our driver, please send the archive"
+	elif a=$(diag | sed -n 's/^alarm: *\(0x[0-9a-f]*\).*/\1/p') && [ -n "$a" ] && ! bit "$a" 4; then
+		say "RESULT   there is light, but the receiver does not lock on it. Not a loose plug, please send the archive"
+	else
+		say "RESULT   still no light. If the fibre is plugged in: clean the plug, push it in until it clicks, try again"
+	fi
 }
 
 meter() {
@@ -399,7 +452,7 @@ cmd=${1:-safe}
 [ $# = 0 ] || shift
 case "$cmd" in
 safe)	check; [ $bad = 1 ] || rx; export_ ;;
-check|rx|meter|register|tx|service|fibre) $cmd "$@" ;;
+check|rx|nolight|meter|register|tx|service|fibre) $cmd "$@" ;;
 reboot|export) ${cmd}_ ;;
 *)	sed -n '/^# usage/,/^#$/s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

@@ -26,6 +26,7 @@ faulty ONU can cut off everyone on the same splitter. Without consent, use an OL
 | | Command | Laser | Shows | Stops when |
 |---|---|---|---|---|
 | 1 | `gpon-test` | off | board, image, crystal, front end, calibration; then 60 s of reception; then the archive | another board, driver not loaded, transmitter not off |
+| 1a | `gpon-test nolight` | off | runs by itself when stage 1 finds no light. Programs the optical chip again without anybody touching the fibre: does the light come back? Then the driver was at fault, not the fibre | |
 | 2 | `gpon-test meter` | off | your readings from power-on through the boot loader to a reboot | any light above -40 dBm: **do not connect this unit to a network** |
 | 3 | `gpon-test register` | off | whether `0x1faf0408` can be used on this board. Needed if the OLT sends message 0x14, which stage 1 tells. **May hang the board**; switch it off and on and run it again, it then turns the feature off | |
 | 4 | `gpon-test tx 180` | **on** | O2 to O5, every change with time, power and bias; holds O5 for 30 s | transmitter fault, light outside a burst, too much current, power or heat, front end silent, disabled by the OLT, time over |

@@ -155,6 +155,29 @@ def kit(c):
     finally: v.stop()
 
 
+def nolight(c):
+    """gpon-test without light: a dark fibre is not blamed on the driver, a receiver that comes back is not blamed on the fibre."""
+    v = c.vm(c.flash()); o = v.olt
+    def run(what, t=150):
+        r = v.sh("gpon-test " + what, t); c.ok("[TIMEOUT]" not in r, f"{what}: no end"); return r
+    try:
+        c.ok(v.wait_state(7), "not in O7"); r = run("check"); c.ok("FAIL" not in r and "STOP" not in r, "check: " + r[-400:])
+        chip = "cat /sys/kernel/debug/*-0070/diag | grep -E 'apd_voltage|raw limiter|raw loop|^ready|^loop'"; good = v.sh(chip)
+        r = run("nolight"); c.ok("nothing to look for" in r, "with light: " + r[-300:])
+        o.light(False); time.sleep(3); r = run("rx 5")
+        c.ok("RESULT" in r and "fault in our driver" not in r, "dark fibre: " + r[-600:]); c.ok("after " in r and "transmitter not off" not in r, "chip: " + r[-300:])
+        o.light(True); time.sleep(8); m = msgs(v); time.sleep(3); c.ok(msgs(v) > m, "no reception after the chip was set up again"); c.ok(v.state() == "7", "not in O7")
+        c.note("chip before: " + " ".join(good.split())[-230:]); c.note("chip after: " + " ".join(v.sh(chip).split())[-230:])
+        # the light is there again exactly while the chip is set up: what a driver fault looks like
+        o.light(False); time.sleep(3); start = len(v.buf)
+        os.write(v.m, b"gpon-test nolight; echo EN'D'\n"); c.need(v.until("Do not touch the fibre", 60, start), "nolight does not start"); time.sleep(4); o.light(True)
+        c.need(v.until("END", 120, start), "nolight: no end"); c.ok("fault in our driver" in v.text(start), "came back: " + v.text(start)[-500:])
+        r = v.sh("gpon-test export > /dev/null; tar -tzf /tmp/gpon-test-result.tar.gz", 60); c.ok("nolight-before.report" in r and "nolight-after.report" in r, "archive: " + r[-300:])
+        c.ok(not o.ploamu, f"sent {len(o.ploamu)} messages"); c.healthy(v)
+        mode(v, "on"); up(c, v, "in service after all that")
+    finally: v.stop()
+
+
 def tv(c):
     """IPTV: only groups that the OLT allows and somebody watches come in, with the tag it wants."""
     def join(n): return v.sh(JOIN % ("RTM_NEWADDR", " | rtnl.const.NLM_F_CREATE", n, n))
@@ -439,7 +462,7 @@ def backup(c):
     c.ok(not written(d, start) - set(DATA), "something was written")
 
 
-ALL = [settled, service, kit, tv, limit, host, hang, firstboot, noubi, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram, backup] if a.ram else [])
+ALL = [settled, service, kit, nolight, tv, limit, host, hang, firstboot, noubi, stop, keep, wipe, listen, nocal, noserial, deadadc, xtal40] + ([update, rollback] if a.old else []) + ([ram, backup] if a.ram else [])
 
 
 def main():
