@@ -1,3 +1,7 @@
+Origin: realldz/econet-42x6-openwrt main
+License: GPL-2.0-only
+Errata: XPON_TRANS_STATUS is at 0x05e0, not inside the 0x040x block, and both stock vGP-42X6V1 and GW040-NS drivers read it. Kept bypassed on EN7523 pending silicon validation of preconditions and polarity (updated by 970-47).
+---
 diff -u -r a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
 --- a/drivers/phy/airoha/phy-airoha-xpon.c	2026-10-12 20:24:47.148294008 +0000
 +++ b/drivers/phy/airoha/phy-airoha-xpon.c	2026-10-12 20:24:47.148643840 +0000

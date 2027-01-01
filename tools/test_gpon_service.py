@@ -489,6 +489,158 @@ exec /bin/sleep 0.01""")
     check("kit: the archive has the log and the report", "<SERIAL>" in text and "== S4" in text, out + text)
     check("kit: and names nobody", SERIAL not in text and "02:11:22" not in text, text)
 
+    # --- gpon-test register hardening & negative controls ---
+    # Stub insmod so we can control whether a fresh PHY ready line appears in dmesg.
+    def reg_setup(stale_hw=True, new_line=None, hang_stage=None, same_boot=True, tx_en=0, uci_ext="1", mod_fail=False):
+        fresh(done=("check", "rx"))
+        front(tx=tx_en)
+        (root / "proc/sys/kernel/random").mkdir(parents=True, exist_ok=True)
+        (root / "proc/sys/kernel/random/boot_id").write_text("boot-current\n")
+        (root / "klog").write_text(
+            "[    1.0] phy: EN7523 PMA: 25 MHz crystal, NCPO 0x63886595\n"
+            + ("[    5.0] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x0000cafe)\n" if stale_hw else "")
+        )
+        (root / "new_klog").write_text(new_line + "\n" if new_line else "")
+        (root / "mod_fail").unlink(missing_ok=True)
+        if mod_fail:
+            (root / "mod_fail").touch()
+        stub("insmod", f"""echo "$*" >> {calls}
+[ ! -e {root}/mod_fail ] || exit 1
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+case "$*" in *gpon_listen_only=1*) echo Y ;; *) echo N ;; esac > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+[ ! -s {root}/new_klog ] || cat {root}/new_klog >> {root}/klog
+""")
+        stub("uci", f"""[ "$1" != -q ] || shift
+case "$*" in
+"get gpon.main.mode") cat {root}/staged 2>/dev/null || echo listen ;;
+"get gpon.main.extended_burst") echo {uci_ext} ;;
+"set gpon.main.extended_burst="*) echo "$*" >> {root}/uci_writes ;;
+"commit gpon") echo COMMIT >> {root}/uci_writes ;;
+"revert gpon") rm -f {root}/staged ;;
+esac""")
+        (root / "uci_writes").unlink(missing_ok=True)
+        if hang_stage:
+            img = b.sh(["-c", 'echo "r1, Linux $(uname -r) $(uname -v)"']).stdout.strip()
+            bid = "boot-current" if same_boot else "boot-previous"
+            (root / "etc/gpon/test/register.try").write_text(f"image={img}\nboot_id={bid}\nstage={hang_stage}\n")
+
+    # 1. Negative control: stale HW(0x0000cafe) in dmesg MUST NOT pass when current insmod emits no new line
+    reg_setup(stale_hw=True, new_line=None)
+    rc, out = kit("register", say="YES\n")
+    check("kit: register rejects stale dmesg", "0x0000cafe" not in out and "UNKNOWN" in out and "timed out" in out
+          and params[1].read_text().strip() == "0" and not (root / "etc/gpon/test/register.ok").exists()
+          and not (root / "etc/gpon/test/register.try").exists(), out)
+
+    # 2. Positive control: fresh HW(0x00051018) emitted after insmod passes & cleans up
+    reg_setup(stale_hw=True, new_line="[   10.0] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00051018)")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register accepts fresh run line", rc == 0 and "0x00051018" in out and "PASS" in out
+          and params[1].read_text().strip() == "0" and (root / "etc/gpon/test/register.ok").exists()
+          and not (root / "etc/gpon/test/register.try").exists(), out)
+
+    # 3. SKIPPED line reports UNKNOWN, never PASS
+    reg_setup(stale_hw=True, new_line="[   10.0] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/SKIPPED(0x00000000)")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register reports SKIPPED as UNKNOWN", "UNKNOWN" in out and "skipped in this run" in out
+          and not (root / "etc/gpon/test/register.ok").exists(), out)
+
+    # 4. Same-boot interrupted register.try is NOT reported as hang & does NOT rewrite uci
+    reg_setup(stale_hw=False, new_line="[   10.0] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00051018)",
+              hang_stage="mmio", same_boot=True)
+    rc, out = kit("register", say="YES\n")
+    check("kit: same-boot interrupted register.try does not claim hang or change uci",
+          "interrupted" in out and "hard hang" not in out and not (root / "uci_writes").exists()
+          and not (root / "etc/gpon/test/register.hang").exists(), out)
+
+    # 5. Different-boot mmio register.try marks suspected MMIO hard hang, refuses auto-retry, leaves uci intact
+    reg_setup(stale_hw=False, new_line="[   10.0] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00051018)",
+              hang_stage="mmio", same_boot=False)
+    rc, out = kit("register", say="YES\n")
+    check("kit: cross-boot mmio marks suspected hang & leaves uci unchanged",
+          rc == 1 and "suspected MMIO hard hang" in out and (root / "etc/gpon/test/register.hang").exists()
+          and not (root / "uci_writes").exists(), out)
+    rc2, out2 = kit("register", say="YES\n")
+    check("kit: subsequent register refuses auto-retry after suspected hang",
+          rc2 == 1 and "refusing auto-retry" in out2 and not (root / "uci_writes").exists(), out2)
+
+    # 6. Different-boot arming register.try does NOT accuse MMIO hang
+    reg_setup(stale_hw=False, new_line="[   10.0] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00051018)",
+              hang_stage="arming", same_boot=False)
+    rc, out = kit("register", say="YES\n")
+    check("kit: cross-boot arming does not accuse MMIO hang",
+          "before MMIO stage" in out and not (root / "etc/gpon/test/register.hang").exists()
+          and not (root / "uci_writes").exists(), out)
+
+    # 7. tx_enabled=1 refuses register test immediately
+    reg_setup(stale_hw=False, tx_en=1)
+    rc, out = kit("register", say="YES\n")
+    check("kit: register refuses when tx_enabled!=0", rc == 1 and "transmitter not off" in out
+          and params[1].read_text().strip() == "0", out)
+
+    # 8. SIGTERM during register wait resets PAR=0, removes register.try, leaves listen-only
+    reg_setup(stale_hw=False, new_line=None)
+    stub("sleep", "exec /bin/sleep 0.5")
+    rc, out = kit("register", say="YES\n", kill="SIGTERM")
+    check("kit: SIGTERM during register resets PAR=0 & cleans register.try",
+          rc != 0 and params[1].read_text().strip() == "0" and not (root / "etc/gpon/test/register.try").exists(), out)
+
+    # 9. Failed insmod cleans up PAR=0 and register.try and fails cleanly
+    reg_setup(stale_hw=False, mod_fail=True)
+    rc, out = kit("register", say="YES\n")
+    check("kit: insmod failure cleans up PAR=0 & register.try",
+          rc == 1 and "insmod airoha-xpon gpon_listen_only=1 failed" in out
+          and params[1].read_text().strip() == "0" and not (root / "etc/gpon/test/register.try").exists(), out)
+
+    # 10. Ring-buffer wrap: old lines dropped, anchor evicted, fresh HW(0x0005beef) STILL detected
+    reg_setup(stale_hw=True)
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+cat > {root}/klog <<'EOK'
+[    9.000001] noise-after-wrap
+[   10.000002] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x0005beef)
+EOK
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register survives dmesg ring-buffer wrap", rc == 0 and "0x0005beef" in out and "PASS" in out, out)
+
+    # 11. Same-microsecond concurrent logging: old HW(0x0000cafe) at 5.000001 ignored, new HW(0x00051234) at 5.000001 accepted
+    reg_setup(stale_hw=False)
+    (root / "klog").write_text(
+        "[    5.000001] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x0000cafe)\n"
+    )
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+echo "[    5.000001] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00051234)" >> {root}/klog
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register handles same-microsecond concurrent logging",
+          rc == 0 and "0x00051234" in out and "0x0000cafe" not in out, out)
+
+    # 12. Truncated dmesg with no new HW line still rejects cleanly (UNKNOWN)
+    reg_setup(stale_hw=True)
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+echo "[   12.000000] unrelated noise only" > {root}/klog
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register handles truncated dmesg without false PASS",
+          "UNKNOWN" in out and "0x0000cafe" not in out and not (root / "etc/gpon/test/register.ok").exists(), out)
+
+    # 13. Same-microsecond truncation (only unrelated line after wrap) with stale HW line absent -> UNKNOWN
+    reg_setup(stale_hw=False)
+    (root / "klog").write_text("[10000.000001] old line\n")
+    stub("insmod", f"""echo "$*" >> {calls}
+mkdir -p {root}/sys/module/airoha_xpon/parameters
+echo Y > {root}/sys/module/airoha_xpon/parameters/gpon_listen_only
+echo "[10000.000002] airoha-xpon-phy 1faf0000.phy: xPON PHY ready: soc=EN7523 gpon=0/0/HW(0x00059999)" >> {root}/klog
+""")
+    rc, out = kit("register", say="YES\n")
+    check("kit: register integer usec comparison works at large uptime",
+          rc == 0 and "0x00059999" in out, out)
+
 
 with tempfile.TemporaryDirectory(prefix="gpon-service-") as tmp:
     board = Board(pathlib.Path(tmp).resolve())

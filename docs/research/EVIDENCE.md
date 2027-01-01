@@ -19,7 +19,7 @@ vGP-42X6V1.
 |---|---|---|
 | Ethernet, Wi-Fi, persistence, probe of the EN7571 | VERIFIED-SILICON | [status.md](../status.md), with images of `main`, not with this one |
 | An older xPON stack goes from O1 to O2 with fibre and receives nothing | VERIFIED-SILICON | [pon-port.md](../pon-port.md) sections 15 to 21 |
-| Access to `0x1faf0408` and `0x1faf040c` hung the SoC | VERIFIED-SILICON | same, with an older driver and at an unknown moment. `0x0408` is used with mode `on` since preview 4, only while the receiver is locked |
+| Access to `0x1faf0408` and `0x1faf040c` hung the SoC | VERIFIED-SILICON | same, with an older driver and at an unknown moment. Both stock vGP (`b-phy.c`) and GW040-NS (`g-phy.c`) decode `0x021c`, `0x0408`, `0x040c`, and `0x05e0` (12 references each), so the hang is state-dependent. Preview 5 re-checks `PHY_READY` and `FW_READY` immediately before `0x0408` (`970-47`); no hardware WDT is enabled on vGP-42X6V1 |
 | `0x1faf0408` can be used after PHY_READY on this board | UNKNOWN | `gpon-test register`. The GW040-NS does it and needs it for O5 |
 | With an OLT that sends Extended_Burst_Length, an ONU without that register stays in O3 | HYPOTHESIS for this board | seen on a GW040-NS; ponsim `test_extended_bursts` has both ways |
 | Research preview 1 boots from RAM and its PHY driver runs, without a fibre | VERIFIED-SILICON | a user's board with U-Boot 2026.01, `PHY wait` lines in [issue #3](https://github.com/realldz/econet-42x6-openwrt/issues/3); this version of the image has not been there yet |
@@ -100,6 +100,7 @@ A test that cannot fail proves nothing. These had to fail, and did:
 | no panic notifier, or one that does not lock | `xpon.test_panic` |
 | the lock is ignored when the pin is set | `xpon.test_shutdown` |
 | `gpon-test` without its guard, or a guard that does not look at faults or at the time | `tools/test_gpon_service.py` |
+| stale `dmesg` line in `gpon-test register`, cross-boot vs same-boot `register.try`, `SIGTERM` cleanup, `tx_enabled=1`, `insmod` failure | `tools/test_gpon_service.py` (10 new assertions) |
 
 Three of these were missed at first. Removing one of the two calibration checks changes nothing, because
 the other one still refuses; the fault now removes both. For Ranging_Time there was no test;

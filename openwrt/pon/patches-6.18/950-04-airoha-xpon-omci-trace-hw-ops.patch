@@ -1,3 +1,7 @@
+Origin: realldz/econet-42x6-openwrt main (diagnostic trace patch)
+License: GPL-2.0-only
+Provenance-Note: Original author sign-off not present in source patch; no Signed-off-by fabricated.
+---
 diff -u -r a/drivers/net/ethernet/airoha/airoha_gpon_omci.c b/drivers/net/ethernet/airoha/airoha_gpon_omci.c
 --- a/drivers/net/ethernet/airoha/airoha_gpon_omci.c	2026-10-12 07:26:21.825676075 +0000
 +++ b/drivers/net/ethernet/airoha/airoha_gpon_omci.c	2026-10-12 07:26:21.894025025 +0000

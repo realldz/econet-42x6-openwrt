@@ -1,3 +1,7 @@
+Origin: realldz/econet-42x6-openwrt main
+License: GPL-2.0-only
+Errata: The diff comment calling 0x1faf0408 'not decoded' is superseded by 950-22/970-46/970-47; both stock vGP-42X6V1 and GW040-NS drivers decode 0x0408 (kept intact here to preserve downstream patch context).
+---
 diff -u -r a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
 --- a/drivers/phy/airoha/phy-airoha-xpon.c	2026-10-11 20:55:03.754577271 +0000
 +++ b/drivers/phy/airoha/phy-airoha-xpon.c	2026-10-11 20:55:03.994801103 +0000

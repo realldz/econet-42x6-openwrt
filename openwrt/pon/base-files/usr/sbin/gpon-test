@@ -27,7 +27,9 @@ PHY=/sys/bus/platform/devices/1faf0000.phy
 PAR=/sys/module/phy_airoha_xpon/parameters/en7523_allow_ext_preamble
 BOARD='econet,vgp-42x6v1'
 LIGHT=				# set while this script has allowed the laser
+REG_ACTIVE=			# set while register() has altered PAR or register.try
 LIT=/tmp/gpon-test.light	# there as long as the laser may be on
+REG_TIMEOUT=20
 bad=0
 
 say() { echo "$*" | tee -a "$LOG"; }
@@ -271,37 +273,149 @@ meter() {
 	fi
 }
 
+reg_cleanup() {
+	[ -n "$REG_ACTIVE" ] || return 0
+	trap '' INT TERM HUP
+	REG_ACTIVE=
+	[ -w "$PAR" ] && echo 0 > "$PAR" 2>/dev/null || true
+	if [ -d /sys/module/airoha_xpon ] && [ "$(val /sys/module/airoha_xpon/parameters/gpon_listen_only)" != Y ]; then
+		/etc/init.d/gpon stop > /dev/null 2>&1 || true
+	fi
+	[ -d /sys/module/airoha_xpon ] || /etc/init.d/gpon start > /dev/null 2>&1 || true
+	rm -f "$DIR/register.try"
+}
+
+register_note() {
+	printf 'image=%s\nboot_id=%s\nstage=%s\n' "$(image)" "$1" "$2" > "$DIR/register.try"
+	sync
+}
+
+dmesg_anchor() {
+	# Print "SEC USEC<TAB>LINE" for the last timestamped line, or empty if none.
+	dmesg 2>/dev/null | awk '
+	/^\[[ ]*[0-9]+\.[0-9]+\]/ {
+		t = $0
+		sub(/^\[[ ]*/, "", t)
+		sub(/\].*$/, "", t)
+		split(t, a, ".")
+		s = a[1] + 0; u = substr(a[2] "000000", 1, 6) + 0
+		last_s = s; last_u = u; last_l = $0; found = 1
+	}
+	END { if (found) printf "%d %d\t%s\n", last_s, last_u, last_l }'
+}
+
+dmesg_since() {
+	# Emit only lines strictly newer than anchor (SEC USEC, LINE), using
+	# integer (sec, usec) comparison so ring-buffer wrap, truncation, and
+	# concurrent same-microsecond logging neither drop new lines nor replay old ones.
+	awk -v s0="$1" -v u0="$2" -v l0="$3" -v has="$4" '
+	function parse_ts(line,    t, a) {
+		if (line ~ /^\[[ ]*[0-9]+\.[0-9]+\]/) {
+			t = line
+			sub(/^\[[ ]*/, "", t)
+			sub(/\].*$/, "", t)
+			split(t, a, ".")
+			ts_s = a[1] + 0
+			ts_u = substr(a[2] "000000", 1, 6) + 0
+			return 1
+		}
+		return 0
+	}
+	{
+		if (has != 1) { print; next }
+		if (!parse_ts($0)) { if (after) print; next }
+		if (ts_s > s0 + 0 || (ts_s == s0 + 0 && ts_u > u0 + 0)) {
+			after = 1; print; next
+		}
+		if (ts_s == s0 + 0 && ts_u == u0 + 0) {
+			if (seen_l0) { after = 1; print }
+			else if ($0 == l0) { seen_l0 = 1 }
+			next
+		}
+	}'
+}
+
 register() {
-	local r
+	local r bid prev_img prev_bid prev_stage anchor a_s=0 a_u=0 a_l="" a_has=0 newlog i=0 tx_ok reason
 	need rx
 	say "== register"
 	[ -w $PAR ] || stop "no such parameter"
-	if [ "$(val "$DIR/register.try")" = "$(image)" ]; then
-		rm -f "$DIR/register.try"
-		fail "the last try did not end: this board hangs on 0x1faf0408"
-		uci set gpon.main.extended_burst=0 && uci commit gpon
-		say "extended bursts are switched off in /etc/config/gpon"
+	bid=$(val /proc/sys/kernel/random/boot_id)
+	[ -n "$bid" ] || bid=unknown
+	if [ "$(val "$DIR/register.hang")" = "$(image)" ]; then
+		fail "previous run suspected an MMIO hard hang on 0x1faf0408; refusing auto-retry"
+		say "note     user config gpon.main.extended_burst was left unchanged ($(uci -q get gpon.main.extended_burst || echo auto))"
+		say "note     to disable manually: uci set gpon.main.extended_burst=0 && uci commit gpon"
 		return
 	fi
+	if [ -s "$DIR/register.try" ]; then
+		prev_img=$(sed -n 's/^image=//p' "$DIR/register.try")
+		prev_bid=$(sed -n 's/^boot_id=//p' "$DIR/register.try")
+		prev_stage=$(sed -n 's/^stage=//p' "$DIR/register.try")
+		rm -f "$DIR/register.try"
+		if [ "$prev_img" = "$(image)" ] && [ "$prev_bid" != "$bid" ] && [ "$prev_stage" = mmio ]; then
+			image > "$DIR/register.hang"
+			sync
+			fail "suspected MMIO hard hang on 0x1faf0408 (previous boot stopped during MMIO stage)"
+			say "note     refusing auto-retry on this image; user config gpon.main.extended_burst was left unchanged"
+			say "note     to disable manually: uci set gpon.main.extended_burst=0 && uci commit gpon"
+			return
+		elif [ "$prev_img" = "$(image)" ] && [ "$prev_bid" = "$bid" ]; then
+			unknown "previous register test was interrupted or crashed before finishing (same boot, stage=${prev_stage:-unknown}); user config unchanged"
+		elif [ "$prev_img" = "$(image)" ]; then
+			unknown "previous register test ended on another boot before MMIO stage (stage=${prev_stage:-unknown}); user config unchanged"
+		fi
+	fi
+	[ "$(field "$(diag | grep '^ready')" tx_enabled)" = 0 ] || stop "transmitter not off; refusing register test"
 	[ -t 0 ] || stop "this stage asks questions, run it in a terminal"
 	echo "The laser stays off. If this board does not like the register it hangs and needs a power cycle;"
-	echo "nothing is written to flash but a note. Run 'gpon-test register' again after that."
+	echo "nothing is written to flash except a boot/stage note. Run 'gpon-test register' again after that."
 	ask "Type: YES" YES || stop "not confirmed"
-	image > "$DIR/register.try"
-	sync
+	REG_ACTIVE=1
+	register_note "$bid" arming
 	/etc/init.d/gpon stop > /dev/null 2>&1
+	if [ -d /sys/module/airoha_xpon ]; then
+		reg_cleanup
+		stop "could not unload airoha-xpon before register test"
+	fi
+	anchor=$(dmesg_anchor)
+	if [ -n "$anchor" ]; then
+		a_s=$(printf '%s\n' "$anchor" | awk -F'\t' '{split($1,a," "); print a[1]}')
+		a_u=$(printf '%s\n' "$anchor" | awk -F'\t' '{split($1,a," "); print a[2]}')
+		a_l=$(printf '%s\n' "$anchor" | cut -f2-)
+		a_has=1
+	fi
+	register_note "$bid" mmio
 	echo 1 > $PAR
-	insmod airoha-xpon gpon_listen_only=1
-	sleep 15
-	r=$(dmesg | sed -n 's/.*xPON PHY ready: .*HW(\(0x[0-9a-f]*\)).*/\1/p' | tail -n 1)
-	echo 0 > $PAR
-	/etc/init.d/gpon restart > /dev/null 2>&1
-	rm -f "$DIR/register.try"
-	if [ -n "$r" ]; then
-		pass "0x1faf0408 can be read on this board: $r"
+	if ! insmod airoha-xpon gpon_listen_only=1; then
+		reg_cleanup
+		fail "insmod airoha-xpon gpon_listen_only=1 failed"
+		return
+	fi
+	if [ "$(val /sys/module/airoha_xpon/parameters/gpon_listen_only)" != Y ]; then
+		reg_cleanup
+		fail "driver did not stay in listen-only mode"
+		return
+	fi
+	while [ $i -lt "$REG_TIMEOUT" ]; do
+		newlog=$(dmesg 2>/dev/null | dmesg_since "$a_s" "$a_u" "$a_l" "$a_has")
+		r=$(echo "$newlog" | sed -n 's/.*xPON PHY ready: .*HW(\(0x[0-9a-f]*\)).*/\1/p' | tail -n 1)
+		[ -n "$r" ] && break
+		reason=$(echo "$newlog" | sed -n 's/.*xPON PHY ready: .*SKIPPED(\([^)]*\)).*/\1/p' | tail -n 1)
+		sleep 1
+		i=$((i + 1))
+	done
+	tx_ok=$(field "$(diag | grep '^ready')" tx_enabled)
+	reg_cleanup
+	if [ "$tx_ok" != 0 ]; then
+		fail "transmitter state changed during register test (tx_enabled=$tx_ok)"
+	elif [ -n "$r" ]; then
+		pass "0x1faf0408 read in current run (listen-only, tx_enabled=0): $r"
 		done_ok register
+	elif [ -n "$reason" ]; then
+		unknown "0x1faf0408 was skipped in this run (SKIPPED($reason)); prerequisites not met"
 	else
-		unknown "the driver did not get to it, was there light?"
+		unknown "timed out after ${REG_TIMEOUT}s waiting for a fresh PHY ready line; was there light?"
 	fi
 }
 
@@ -432,7 +546,7 @@ export_() {
 	mkdir -p $o
 	# gpon-report masks what it prints; the notes of this script go through the same filter
 	gpon-report 10 > $o/report.txt 2>/dev/null
-	for f in "$DIR"/log "$DIR"/meter "$DIR"/last-light "$DIR"/*.report "$DIR"/*.ok; do
+	for f in "$DIR"/log "$DIR"/meter "$DIR"/last-light "$DIR"/register.try "$DIR"/register.hang "$DIR"/*.report "$DIR"/*.ok; do
 		[ ! -f "$f" ] || gpon-report --mask < "$f" > "$o/${f##*/}"
 	done
 	tar -C "${o%/*}" -czf $o.tar.gz "${o##*/}"
@@ -445,7 +559,7 @@ mkdir -p $DIR
 LOG=$DIR/log
 [ ! -f $LOG ] || [ "$(wc -c < $LOG)" -lt 65536 ] || mv $LOG $LOG.old
 n0=$(status mib-objects)
-trap 'dark' EXIT
+trap 'reg_cleanup; dark' EXIT
 trap 'exit 130' INT TERM HUP
 trap '' TSTP			# Ctrl-Z would leave the laser on with nobody watching
 cmd=${1:-safe}
@@ -456,5 +570,6 @@ check|rx|nolight|meter|register|tx|service|fibre) $cmd "$@" ;;
 reboot|export) ${cmd}_ ;;
 *)	sed -n '/^# usage/,/^#$/s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac
+reg_cleanup
 dark || bad=1
 exit $bad

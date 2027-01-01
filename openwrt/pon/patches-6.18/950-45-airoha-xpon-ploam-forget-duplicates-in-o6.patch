@@ -1,3 +1,7 @@
+Origin: Sirherobrine23/airoha_kernel commit cb9d93420 (Cristian Papa <pcristian292@gmail.com>)
+License: GPL-2.0-only
+Provenance-Note: Ported from upstream community commit; original author's Signed-off-by is not fabricated here.
+---
 From: Cristian Papa <pcristian292@gmail.com>
 Subject: [PATCH] net: airoha: xpon: ploam: forget duplicates when entering O6
 

@@ -22,6 +22,12 @@ the file. New files have an SPDX line. AlphaWRT is
 [idiazraz/gn630v-alphawrt](https://github.com/idiazraz/gn630v-alphawrt), GPL-2.0; the author of each
 patch used is named in the patch here.
 
+**Provenance gap (six `950-*` patches + `970-47` without `Signed-off-by:`):** `950-01`, `950-04`,
+`950-05`, `950-40`, `950-45` (ported from Cristian Papa, `Sirherobrine23/airoha_kernel` `cb9d93420`),
+`950-90`, and `970-47` carry explicit `Origin:`, `License:`, and `Provenance-Note:` headers instead
+of a fabricated `Signed-off-by:`. Author sign-off must be added directly by each author before
+upstream submission.
+
 **Earlier versions of some of these patches** are in the `gw040ns-openwrt` repository under made-up
 author names, some of them with a `Signed-off-by` that names the OpenWrt mailing list. OpenWrt never
 saw or signed them. The headers here name the real author and the AlphaWRT patches they come from.
@@ -59,6 +65,7 @@ The last column uses the words of [EVIDENCE.md](EVIDENCE.md). "Ran on silicon" r
 | `970-41` | phy: airoha: xpon: lock the transmitter and its pin in one step; off in a panic and an emergency restart | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-43` | phy: airoha: xpon: count how often the receiver came and went; downstream counters on request | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-46` | phy: airoha: xpon: touch 0x0408 only while the receiver is locked | Trương Phạm Gia Nguyên | MODEL-TESTED; the register itself: seen working on a GW040-NS only |
+| `970-47` | phy: airoha: xpon: re-check PHY_READY/FW_READY immediately before 0x0408 and correct 0x021c/0x040c/0x05e0 comments | Antigravity independent audit (no fabricated `Signed-off-by:`) | MODEL-TESTED (Preview 5) |
 
 ### Optical frontend
 
