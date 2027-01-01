@@ -943,3 +943,10 @@ O1 on both LOS and LOF, and so does this driver.
 **`0x021c`.** The other EN7523 board reads this register at every status dump and
 runs, so it does not hang the bus there. This driver leaves it alone all the same:
 nothing needs it.
+
+**Optical chip.** The bring-up of the EN7571 by the vendor driver and by this one was recorded
+against the same made-up chip and compared write by write. On the receive side both leave the
+same values (gain, LOS thresholds, APD enable and soft start) and use the same order; the APD
+code differs by 2 steps at most between -60 and 110 degC. Two differences are meant: here the
+transmit loop stays stopped, and the vendor does not watch for a chip that lost its settings
+either (`970-48`).

@@ -208,6 +208,36 @@ static void test_failures(struct kunit *test)
 	}
 }
 
+/*
+ * The chip resets by itself and answers on. The receiver must get its APD bias
+ * back and the laser must not come on by itself, but not without end.
+ */
+static void test_silent_reset(struct kunit *test)
+{
+	unsigned int i, resets;
+
+	start(test);
+	for (i = 0; i < 5; i++) {
+		if (i & 1)
+			KUNIT_EXPECT_EQ(test, light(), 0);
+		sim_sleep(20000);
+		resets = laser.resets;
+		laser_reset();
+		KUNIT_ASSERT_EQ(test, laser.regs[EN7571_APD_DAC_CODE + 1], 0);
+		sim_sleep(3000);
+		KUNIT_EXPECT_EQ(test, laser.resets, resets + 1 + (i < 3));
+		KUNIT_EXPECT_EQ(test, laser.regs[EN7571_APD_DAC_CODE + 1], i < 3);
+		KUNIT_EXPECT_FALSE(test, laser_on());
+		if (i < 3) {
+			check_programmed(test);
+			KUNIT_EXPECT_TRUE(test, state(test).ready);
+			KUNIT_EXPECT_FALSE(test, state(test).tx_enabled);
+		}
+		optical_frontend_tx_enable(fe(), false);
+	}
+	KUNIT_EXPECT_EQ(test, chip()->lddla.i2c_errors, 0);
+}
+
 /* A chip that is not programmed completely must not light up. */
 static void test_bad_start(struct kunit *test)
 {
@@ -497,6 +527,25 @@ static void test_link_bus_faults(struct kunit *test)
 	KUNIT_EXPECT_LE(test, laser.max_ibias, 0x500);
 }
 
+/* The chip resets by itself while the link carries traffic. */
+static void test_link_silent_reset(struct kunit *test)
+{
+	int i;
+
+	link_start(test);
+	wait_service(test, 6000);
+	for (i = 0; i < 3; i++) {
+		/* Deactivated twice soon after O5, the MAC stays dark for 60 s. */
+		sim_sleep(60000 + get_random_u32_below(3000));
+		laser_reset();
+		KUNIT_EXPECT_FALSE(test, laser_on());
+		sim_sleep(3000);
+		wait_service(test, 90000);
+		KUNIT_EXPECT_TRUE(test, laser_on());
+		KUNIT_EXPECT_EQ(test, laser.regs[EN7571_APD_DAC_CODE + 1], 1);
+	}
+}
+
 /* Three times light at the wrong moment, and the ONU stays dark. */
 static void test_link_rogue(struct kunit *test)
 {
@@ -575,6 +624,7 @@ static struct kunit_case cases[] = {
 	KUNIT_CASE(test_uncalibrated),
 	KUNIT_CASE(test_glitches),
 	KUNIT_CASE_SLOW(test_failures),
+	KUNIT_CASE_SLOW(test_silent_reset),
 	KUNIT_CASE_SLOW(test_bad_start),
 	KUNIT_CASE_SLOW(test_bad_readings),
 	KUNIT_CASE_SLOW(test_dead_adc),
@@ -585,6 +635,7 @@ static struct kunit_case cases[] = {
 	KUNIT_CASE(test_removal),
 	KUNIT_CASE(test_link),
 	KUNIT_CASE(test_link_bus_faults),
+	KUNIT_CASE(test_link_silent_reset),
 	KUNIT_CASE(test_link_rogue),
 	{}
 };

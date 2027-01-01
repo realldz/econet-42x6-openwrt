@@ -145,7 +145,7 @@ unsafe() {
 }
 
 check() {
-	local d m
+	local d l m
 	say "== check"
 	m=$(cat /tmp/sysinfo/board_name 2>/dev/null)
 	[ "$m" = "$BOARD" ] || stop "this is '$m', the test is for $BOARD only"
@@ -165,6 +165,8 @@ check() {
 		unknown "no valid laser calibration: tx will refuse"
 	[ "$(field "$(echo "$d" | grep '^ready')" tx_enabled)" = 0 ] && pass "transmitter off, says the front end" ||
 		fail "transmitter not off"
+	l=$(echo "$d" | sed -n 's/^settings: *lost \([0-9]*\) .*/\1/p')
+	[ "${l:-0}" = 0 ] || unknown "the EN7571 lost its settings $l times since the start and was programmed again, please send the archive"
 	[ "$(dmesg | grep -cE 'WARNING: |BUG|Oops|Internal error|Unable to handle')" = 0 ] && pass "no kernel warnings" ||
 		fail "kernel warnings, see export"
 	[ $bad = 0 ] && done_ok check
@@ -184,6 +186,7 @@ rx() {
 	say "light    $(awk -v n="$r" 'BEGIN { if (n + 0 > 0) printf "%.2f dBm", 10 * log(n / 1000000) / log(10); else printf "?" }'), alarm $d"
 	if [ -n "$d" ] && bit "$d" 4; then
 		fail "no light from the OLT, or too little"
+		diag | grep '^raw receive\|^rssi: ' | while read -r n; do say "         $n"; done
 	fi
 	[ "$(field "$l1" ready)" = 1 ] && pass "the receiver is locked" || fail "the receiver is not locked"
 	[ "$(field "$l0" lost_count)" = "$(field "$l1" lost_count)" ] && pass "and stayed locked" || fail "it lost the signal meanwhile"

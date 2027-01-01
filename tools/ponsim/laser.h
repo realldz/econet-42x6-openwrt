@@ -30,6 +30,7 @@ struct laser {
 extern struct laser laser;
 
 void laser_defaults(void);
+void laser_reset(void);
 bool laser_on(void);
 
 #endif

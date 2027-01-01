@@ -65,7 +65,8 @@ The last column uses the words of [EVIDENCE.md](EVIDENCE.md). "Ran on silicon" r
 | `970-41` | phy: airoha: xpon: lock the transmitter and its pin in one step; off in a panic and an emergency restart | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-43` | phy: airoha: xpon: count how often the receiver came and went; downstream counters on request | Trương Phạm Gia Nguyên | MODEL-TESTED |
 | `970-46` | phy: airoha: xpon: touch 0x0408 only while the receiver is locked | Trương Phạm Gia Nguyên | MODEL-TESTED; the register itself: seen working on a GW040-NS only |
-| `970-47` | phy: airoha: xpon: re-check PHY_READY/FW_READY immediately before 0x0408 and correct 0x021c/0x040c/0x05e0 comments | Antigravity independent audit (no fabricated `Signed-off-by:`) | MODEL-TESTED (Preview 5) |
+| `970-47` | phy: airoha: xpon: re-check PHY_READY/FW_READY immediately before 0x0408 and correct 0x021c/0x040c/0x05e0 comments | independent audit (no fabricated `Signed-off-by:`) | MODEL-TESTED (Preview 5) |
+| `970-48` | net: optical: en7571: program the chip again when it lost its settings | Trương Phạm Gia Nguyên | MODEL-TESTED; not known to happen on a board |
 
 ### Optical frontend
 

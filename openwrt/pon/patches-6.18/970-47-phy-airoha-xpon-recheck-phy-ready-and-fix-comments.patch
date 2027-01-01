@@ -25,7 +25,7 @@ Also update the EN7523 guard comments and debug message for 0x021c, 0x040c
 and 0x05e0 to reflect that they exist in stock firmware and remain guarded
 only pending board-specific silicon validation.
 
-Origin: Antigravity independent audit of vGP-42X6V1 Preview 4
+Origin: independent audit of vGP-42X6V1 Preview 4
 License: GPL-2.0-only
 Provenance-Note: No Signed-off-by added by automation; author confirmation required.
 ---

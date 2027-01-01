@@ -59,7 +59,7 @@ static void laser_currents(u32 *ibias, u32 *imod)
 	*ibias = clamp_t(int, sum - *imod / 2, 0, 0xfff);
 }
 
-static void laser_reset(void)
+void laser_reset(void)
 {
 	memset(laser.regs, 0, sizeof(laser.regs));
 	R(EN7571_FT_ADC_CLK_CLR) = EN7571_ID1;
