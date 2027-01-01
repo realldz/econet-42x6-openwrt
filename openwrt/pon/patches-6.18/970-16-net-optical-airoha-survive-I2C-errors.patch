@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:29:47 +0700
+Subject: [PATCH] net: optical: airoha: survive I2C errors
+
+One failed transfer set i2c_failed for good, and the transmitter stayed
+off until the module was loaded again. Repeat a failed transfer twice, and
+when the chip was really gone, program it from the start as soon as it
+answers. That leaves the laser off until the MAC enables it. Faults of the
+transmitter itself (rogue latch, high power) stay latched as before.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/optical/airoha/airoha_lddla.h     |  1 +
+ .../net/optical/airoha/airoha_lddla_core.c    | 44 +++++++---
+ drivers/net/optical/airoha/en7571.h           |  5 ++
+ drivers/net/optical/airoha/en7571_main.c      | 86 +++++++++++++------
+ 4 files changed, 97 insertions(+), 39 deletions(-)
+
+diff --git a/drivers/net/optical/airoha/airoha_lddla.h b/drivers/net/optical/airoha/airoha_lddla.h
+index 9799507..7984517 100644
+--- a/drivers/net/optical/airoha/airoha_lddla.h
++++ b/drivers/net/optical/airoha/airoha_lddla.h
+@@ -231,6 +231,7 @@ struct airoha_lddla {
+ 	bool tx_enabled;
+ 	bool tx_fault_latched;
+ 	bool i2c_failed;
++	u32 i2c_errors;
+ 	u8 tx_alarm_streak;
+ 	u8 rogue_clear_count;
+ 	enum airoha_lddla_bob_source bob_source;
+diff --git a/drivers/net/optical/airoha/airoha_lddla_core.c b/drivers/net/optical/airoha/airoha_lddla_core.c
+index 23ac60a..dcd585c 100644
+--- a/drivers/net/optical/airoha/airoha_lddla_core.c
++++ b/drivers/net/optical/airoha/airoha_lddla_core.c
+@@ -69,6 +69,29 @@
+  * chip code frequently addresses "reg + 1/2/3" to reach a specific lane.
+  */
+ 
++/*
++ * A failed transfer can lock the transmitter, so give a glitch on the bus a
++ * second and a third chance. Every access may be repeated without harm.
++ */
++#define LDDLA_I2C_TRIES		3
++
++static int lddla_transfer(struct airoha_lddla *lddla, struct i2c_msg *msg,
++			  int num)
++{
++	int ret, i;
++
++	for (i = 0; i < LDDLA_I2C_TRIES; i++) {
++		if (i)
++			usleep_range(200, 400);
++		ret = i2c_transfer(lddla->client->adapter, msg, num);
++		if (ret == num)
++			return 0;
++	}
++
++	lddla->i2c_errors++;
++	return ret < 0 ? ret : -EIO;
++}
++
+ /**
+  * lddla_rd() - read a byte range from the register file.
+  * @lddla: device
+@@ -87,12 +110,8 @@ int lddla_rd(struct airoha_lddla *lddla, u16 addr, u8 *buf, int len)
+ 		{ .addr = lddla->client->addr, .flags = I2C_M_RD, .len = len,
+ 		  .buf = buf },
+ 	};
+-	int ret;
+ 
+-	ret = i2c_transfer(lddla->client->adapter, msg, 2);
+-	if (ret < 0)
+-		return ret;
+-	return ret == 2 ? 0 : -EIO;
++	return lddla_transfer(lddla, msg, 2);
+ }
+ 
+ /**
+@@ -108,7 +127,9 @@ int lddla_rd(struct airoha_lddla *lddla, u16 addr, u8 *buf, int len)
+ int lddla_wr(struct airoha_lddla *lddla, u16 addr, const u8 *buf, int len)
+ {
+ 	u8 tmp[2 + 4];
+-	int ret;
++	struct i2c_msg msg = {
++		.addr = lddla->client->addr, .len = len + 2, .buf = tmp,
++	};
+ 
+ 	if (len > 4)
+ 		return -EINVAL;
+@@ -117,10 +138,7 @@ int lddla_wr(struct airoha_lddla *lddla, u16 addr, const u8 *buf, int len)
+ 	tmp[1] = addr & 0xff;
+ 	memcpy(&tmp[2], buf, len);
+ 
+-	ret = i2c_master_send(lddla->client, tmp, len + 2);
+-	if (ret < 0)
+-		return ret;
+-	return ret == len + 2 ? 0 : -EIO;
++	return lddla_transfer(lddla, &msg, 1);
+ }
+ 
+ /* Read a single byte lane. */
+@@ -604,7 +622,7 @@ airoha_lddla_frontend_get_state(struct optical_frontend *frontend,
+ 	memset(state, 0, sizeof(*state));
+ 	state->present = true;
+ 	state->ready = lddla->ready && !lddla->i2c_failed && !lddla->tx_fault_latched;
+-	state->tx_fault = lddla->tx_fault_latched;
++	state->tx_fault = lddla->tx_fault_latched || lddla->i2c_failed;
+ 	state->tx_enabled = lddla->tx_enabled;
+ 	state->calibrated = lddla->bob_valid;
+ 	state->valid = OPTICAL_FRONTEND_STATE_F_PRESENT |
+@@ -892,9 +910,9 @@ static int airoha_lddla_diag_show(struct seq_file *s, void *unused)
+ 	seq_printf(s, "ddmi bias:   0x%04x\n", lddla->ddmi_current);
+ 	seq_printf(s, "ddmi tx_pwr: 0x%04x\n", lddla->ddmi_tx_power);
+ 	seq_printf(s, "ddmi rx_pwr: 0x%04x\n", lddla->ddmi_rx_power);
+-	seq_printf(s, "ready:       %u (tx_enabled=%u tx_fault=%u i2c_failed=%u)\n",
++	seq_printf(s, "ready:       %u (tx_enabled=%u tx_fault=%u i2c_failed=%u i2c_errors=%u)\n",
+ 		   lddla->ready, lddla->tx_enabled, lddla->tx_fault_latched,
+-		   lddla->i2c_failed);
++		   lddla->i2c_failed, lddla->i2c_errors);
+ 	seq_printf(s, "alarm:       0x%04x\n", lddla->alarm);
+ 	seq_printf(s, "bob:         %s, %zu bytes, source format %s\n",
+ 		   lddla->bob_valid ? "valid" : "not loaded", lddla->bob_len,
+diff --git a/drivers/net/optical/airoha/en7571.h b/drivers/net/optical/airoha/en7571.h
+index 1cbbda2..3314047 100644
+--- a/drivers/net/optical/airoha/en7571.h
++++ b/drivers/net/optical/airoha/en7571.h
+@@ -29,6 +29,9 @@
+ #define EN7571_VERSION			3
+ #define EN7571_DEFAULT_FW		"airoha/en7571_bob.bin"
+ 
++#define EN7571_ROGUE_STRIKES		3	/* rogue latches before TX is locked */
++#define EN7571_RECOVER_SECS		5	/* between attempts after an I2C failure */
++
+ /*
+  * Per-device state for one EN7571 LDDLA controller.  The shared airoha_lddla
+  * object (transport / flash / hwmon / SFP) must be the first member.
+@@ -95,6 +98,8 @@ struct en7571_priv {
+ 
+ 	u32 t_apd;		/* APD update interval (s) */
+ 
++	unsigned long recover_at;	/* next attempt after an I2C failure */
++
+ 	/* Free-running 1 Hz tick counter. */
+ 	u32 cnt;
+ };
+diff --git a/drivers/net/optical/airoha/en7571_main.c b/drivers/net/optical/airoha/en7571_main.c
+index c71b9c2..a5abfb0 100644
+--- a/drivers/net/optical/airoha/en7571_main.c
++++ b/drivers/net/optical/airoha/en7571_main.c
+@@ -291,6 +291,53 @@ void en7571_tick(struct en7571_priv *priv)
+ 	priv->cnt++;
+ }
+ 
++/* The chip saw light outside a burst. The third time locks the transmitter. */
++static bool en7571_rogue_strike(struct en7571_priv *priv)
++{
++	struct airoha_lddla *lddla = &priv->lddla;
++
++	if (++lddla->rogue_clear_count < EN7571_ROGUE_STRIKES)
++		return false;
++
++	dev_crit(lddla->dev, "EN7571 rogue-ONU latched %u times; locking TX off\n",
++		 lddla->rogue_clear_count);
++	lddla->tx_fault_latched = true;
++	return true;
++}
++
++static void en7571_set_defaults(struct en7571_priv *priv);
++
++/*
++ * The state of the chip is unknown after a failed transfer. Once it answers
++ * again, program it from the start, which leaves the laser off. TX_DISABLE is
++ * asserted meanwhile: every caller does that when an operation fails. A fault
++ * of the transmitter itself stays latched.
++ */
++static void en7571_recover(struct en7571_priv *priv)
++{
++	struct airoha_lddla *lddla = &priv->lddla;
++	u32 errors, rogue;
++
++	if (time_before(jiffies, priv->recover_at))
++		return;
++	priv->recover_at = jiffies + EN7571_RECOVER_SECS * HZ;
++
++	/* A reset clears the rogue latch, so look at it first. */
++	if (lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue))
++		return;
++	if (rogue & EN7571_ROGUE_ONU_STATUS_MASK)
++		en7571_rogue_strike(priv);
++
++	errors = lddla->i2c_errors;
++	en7571_set_defaults(priv);
++	if (en7571_detect(priv) != 1 || en7571_init(priv) ||
++	    lddla->i2c_errors != errors)
++		return;
++
++	lddla->i2c_failed = false;
++	dev_info(lddla->dev, "EN7571 answers again and is reprogrammed\n");
++}
++
+ static void en7571_tick_work(struct work_struct *work)
+ {
+ 	struct en7571_priv *priv = container_of(to_delayed_work(work),
+@@ -298,7 +345,10 @@ static void en7571_tick_work(struct work_struct *work)
+ 
+ 	/* If a diagnostic path is holding the lock, skip this tick. */
+ 	if (!lddla_lock(&priv->lddla)) {
+-		en7571_tick(priv);
++		if (priv->lddla.i2c_failed)
++			en7571_recover(priv);
++		else
++			en7571_tick(priv);
+ 		mutex_unlock(&priv->lddla.lock);
+ 	}
+ 
+@@ -379,17 +429,14 @@ static int en7571_quiesce(struct en7571_priv *priv)
+ 	ret = en7571_dcl_stop(priv);
+ 	if (ret) {
+ 		/*
+-		 * GPON-04 (R10): the DCL stop (I2C) failed, so the real
+-		 * EN7571 transmitter state is UNCONFIRMED. Do not pretend TX
+-		 * is safely off: record the I2C failure and latch the fault so
+-		 * nothing auto-re-enables TX until an explicit verified rearm.
+-		 * The board TX_DISABLE GPIO is gated independently at the xPON
+-		 * PHY layer by airoha_xpon_tx_enable(false).
++		 * The real state of the transmitter is unknown now. Nothing
++		 * enables it again until en7571_recover() has programmed the
++		 * chip anew. The TX_DISABLE signal of the board is gated on
++		 * its own by airoha_xpon_tx_enable(false).
+ 		 */
+ 		priv->lddla.i2c_failed = true;
+-		priv->lddla.tx_fault_latched = true;
+ 		dev_crit(priv->lddla.dev,
+-			 "EN7571 DCL stop failed (%d); TX state UNCONFIRMED, latching fault\n",
++			 "EN7571 DCL stop failed (%d), transmitter state unknown\n",
+ 			 ret);
+ 	}
+ 	priv->lddla.tx_enabled = false;
+@@ -435,7 +482,7 @@ static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
+ 	    lddla->tx_fault_latched)
+ 		return -EPERM;
+ 
+-	if (lddla->rogue_clear_count >= 3) {
++	if (lddla->rogue_clear_count >= EN7571_ROGUE_STRIKES) {
+ 		dev_crit(lddla->dev,
+ 			 "EN7571 rogue clear limit reached (%u); refusing auto-rearm\n",
+ 			 lddla->rogue_clear_count);
+@@ -461,29 +508,16 @@ static int en7571_op_tx_rearm(struct airoha_lddla *lddla)
+ 
+ 		ret = lddla_rd32(lddla, EN7571_ROGUE_ONU_DET_CTRL, &rogue_sts);
+ 		if (ret) {
+-			/*
+-			 * R10-01: the rogue-ONU latch state is UNKNOWN (I2C read
+-			 * failed). Fail closed -- latch TX off and return rather
+-			 * than clearing and re-arming into an unverified state.
+-			 */
++			/* Do not rearm without knowing the rogue latch. */
+ 			lddla->i2c_failed = true;
+-			lddla->tx_fault_latched = true;
+ 			dev_crit(lddla->dev,
+-				 "EN7571 rogue-status read failed (%d); latching TX off\n",
++				 "EN7571 rogue-status read failed (%d), keeping TX off\n",
+ 				 ret);
+ 			en7571_quiesce(priv);
+ 			return ret;
+ 		}
+ 		if (rogue_sts & EN7571_ROGUE_ONU_STATUS_MASK) {
+-			/*
+-			 * R10-04: a genuine rogue-ONU latch. Lock out on the 3rd
+-			 * strike -- before a 3rd re-arm into the rogue condition.
+-			 */
+-			if (++lddla->rogue_clear_count >= 3) {
+-				dev_crit(lddla->dev,
+-					 "EN7571 rogue-ONU latched %u times; locking TX off\n",
+-					 lddla->rogue_clear_count);
+-				lddla->tx_fault_latched = true;
++			if (en7571_rogue_strike(priv)) {
+ 				en7571_quiesce(priv);
+ 				return -EPERM;
+ 			}

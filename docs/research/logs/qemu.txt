@@ -1,0 +1,32 @@
+# tools/twin/check_image.py. MODEL-TESTED, not silicon.
+# Preview 6, commit ff954619cc6a
+# openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin
+# SHA256: 694e963b1b64ec2fe36f492c9f6c104b2d3d68fac42522a9509deb074ce70e66
+# openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin
+# SHA256: 38778cf95be56308e7e4bff11f75ffe3208bed5906f8ea494e761b57d3717d2d
+# Upgraded from and rolled back to: research preview 5
+# SHA256: 6c45790206e1a0eb74bcb9255d95bd9eb92f46e6363a7421010074625532af32
+
+ok   tv         16 checks,  83 s; policed=0 filtered=0 multicast=200 joins=8 reports=0
+ok   service    37 checks, 117 s; in service after 0.3 s; 11 activations
+ok   limit      19 checks, 122 s; up 7 of 100; down 19 of 100
+ok   host       12 checks,  59 s
+ok   settled     4 checks, 192 s
+ok   nolight    18 checks, 201 s; chip before: loop|^ready|^loop' ready: 1 (tx_enabled=0 tx_fault=0 i2c_failed=0 i2c_errors=0) loop: dual-closed apd_voltage: 34650 mV raw limiter: ibias=0x00800000 imod=0x00320000 raw loop: ctrl0=0x00000001 setpoint=0x02000480 pav_p1=0x01000300; chip after: loop|^ready|^loop' ready: 1 (tx_enabled=0 tx_fault=0 i2c_failed=0 i2c_errors=0) loop: dual-closed apd_voltage: 36477 mV raw limiter: ibias=0x00800000 imod=0x00320000 raw loop: ctrl0=0x00000001 setpoint=0x02000480 pav_p1=0x01000300
+ok   kit        43 checks, 219 s; Ctrl-C: off after 1 s; Ctrl-Z, Ctrl-C: off after 2 s; SIGHUP: off after 13 s; SIGKILL: off after 0 s
+ok   firstboot  18 checks, 237 s; normal; recovery; recovery
+ok   stop       13 checks, 194 s
+ok   hang        7 checks, 271 s; driver loaded: yyyny
+ok   listen     20 checks,  86 s; 53 driver lines in the kernel log
+ok   nocal       4 checks,  66 s; state 
+ok   noserial    4 checks,  71 s; state 7
+ok   keep       23 checks, 267 s; boot 0: stop stored True; boot 1: stop stored True
+ok   wipe       23 checks, 263 s; boot 0: stop stored True; boot 1: stop stored True
+ok   noubi      35 checks, 370 s
+ok   deadadc     4 checks,  68 s; state 5
+ok   xtal40      4 checks,  63 s
+ok   backup     15 checks,  91 s; ECC errors {'tclinux_slave': '1', 'rootfs': '1', 'rootfs_data': '1', 'nand-backup': '3'}
+ok   ram        21 checks, 174 s; installed: 0 blocks written; stock: 0 blocks written
+ok   rollback   15 checks, 212 s
+ok   update     23 checks, 224 s; boot 0: stop stored True; boot 1: stop stored True
+22/22 scenarios ok (MODEL-TESTED)

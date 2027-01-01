@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:28:26 +0700
+Subject: [PATCH 42/46] net: airoha: gpon: show what the OLT asks of new ONUs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The first vGP-42X6V1 that received an OLT only told the types of the
+messages, 0x01 and 0x14. Their contents, guard time, preambles, delimiter and
+delay, decide whether the first burst arrives. Keep the last of each and show
+it in sysfs. It is the same for all ONUs and names none.
+
+Also show the errors of the receive FIFO: a message lost there was not
+counted as dropped.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 52 ++++++++++++++++++++++-
+ drivers/net/ethernet/airoha/airoha_xpon.h |  3 ++
+ 2 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index a97b5dd..4f79941 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1575,6 +1575,30 @@ static bool gpon_ploam_log_o5_type(enum gpon_state st, u8 type)
+ 	}
+ }
+ 
++/*
++ * Upstream_Overhead and Extended_Burst_Length say how a burst has to look. They
++ * go to everybody and name nobody. An ONU that only listens does not act on
++ * them, but whoever prepares the first burst wants to know them.
++ */
++static void gpon_note_discovery(struct xpon_priv *priv, u8 onu, u8 type,
++				const struct ploam_msg *msg)
++{
++	unsigned int i;
++
++	if (onu != PLOAM_ONU_BCAST || (type != PLOAM_DOWN_UPSTREAM_OVERHEAD &&
++				       type != PLOAM_DOWN_EXTENDED_BURST_LEN))
++		return;
++
++	i = type == PLOAM_DOWN_EXTENDED_BURST_LEN;
++	if (priv->discovery_count[i] &&
++	    memcmp(&priv->discovery[i], msg, sizeof(*msg)))
++		dev_info_ratelimited(priv->dev,
++				     "the OLT changed its message %#04x\n",
++				     type);
++	priv->discovery[i] = *msg;
++	WRITE_ONCE(priv->discovery_count[i], priv->discovery_count[i] + 1);
++}
++
+ static void gpon_process_ploam_queue(struct xpon_priv *priv)
+ {
+ 	struct ploam_msg msg;
+@@ -1599,6 +1623,7 @@ static void gpon_process_ploam_queue(struct xpon_priv *priv)
+ 		if (type < 32)
+ 			WRITE_ONCE(priv->ploam_rx_types,
+ 				   priv->ploam_rx_types | BIT(type));
++		gpon_note_discovery(priv, onu, type, &msg);
+ 		ploam_handle_downstream(priv->ploam, &msg);
+ 	}
+ }
+@@ -1993,13 +2018,35 @@ static ssize_t gpon_ploam_rx_show(struct device *dev,
+ {
+ 	struct xpon_priv *priv = dev_get_drvdata(dev);
+ 
+-	return sysfs_emit(buf, "messages=%u dropped=%u types=%#x\n",
++	return sysfs_emit(buf,
++			  "messages=%u dropped=%u types=%#x fifo_errors=%d\n",
+ 			  READ_ONCE(priv->ploam_rx_messages),
+ 			  READ_ONCE(priv->ploam_rx_drops),
+-			  READ_ONCE(priv->ploam_rx_types));
++			  READ_ONCE(priv->ploam_rx_types),
++			  atomic_read(&priv->diag_fifo_raw));
+ }
+ static DEVICE_ATTR_RO(gpon_ploam_rx);
+ 
++/* The last Upstream_Overhead (0x01) and Extended_Burst_Length (0x14) */
++static ssize_t gpon_discovery_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct xpon_priv *priv = dev_get_drvdata(dev);
++	unsigned int i;
++	int len = 0;
++
++	for (i = 0; i < ARRAY_SIZE(priv->discovery); i++)
++		len += sysfs_emit_at(buf, len, "type=%#04x count=%u content=%04x%08x%08x\n",
++				     i ? PLOAM_DOWN_EXTENDED_BURST_LEN :
++				     PLOAM_DOWN_UPSTREAM_OVERHEAD,
++				     READ_ONCE(priv->discovery_count[i]),
++				     READ_ONCE(priv->discovery[i].value[0]) & 0xffff,
++				     READ_ONCE(priv->discovery[i].value[1]),
++				     READ_ONCE(priv->discovery[i].value[2]));
++	return len;
++}
++static DEVICE_ATTR_RO(gpon_discovery);
++
+ /* Frames that were dropped because the OLT wants it so */
+ static ssize_t gpon_omci_drops_show(struct device *dev,
+ 				    struct device_attribute *attr, char *buf)
+@@ -2019,6 +2066,7 @@ static struct attribute *gpon_attrs[] = {
+ 	&dev_attr_gpon_bip.attr,
+ 	&dev_attr_gpon_emergency_stop.attr,
+ 	&dev_attr_gpon_ploam_rx.attr,
++	&dev_attr_gpon_discovery.attr,
+ 	&dev_attr_gpon_omci_drops.attr,
+ 	NULL
+ };
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index a8a1788..26e2a04 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -490,6 +490,9 @@ struct xpon_priv {
+ 	u32			ploam_rx_drops;
+ 	u32			ploam_rx_messages;
+ 	u32			ploam_rx_types;
++	/* what the OLT asks of new ONUs, as received */
++	struct ploam_msg	discovery[2];
++	u32			discovery_count[2];
+ 	u32			assign_onu_fastpath;
+ 	/* Cumulative O3/O4 & FIFO diagnostic counters (read-only telemetry). */
+ 	atomic_t		diag_assign_seen;

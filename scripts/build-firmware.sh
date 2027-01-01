@@ -400,6 +400,10 @@ fi
 set_cfg "CONFIG_KERNEL_DEVTMPFS" "y"
 set_cfg "CONFIG_KERNEL_DEVTMPFS_MOUNT" "y"
 
+# Multipath TCP is of no use on a router with one uplink: it only concerns
+# connections that end on the board. It is the largest optional part of the kernel.
+set_cfg_off "CONFIG_KERNEL_MPTCP"
+
 # ---------------------------------------------------------------------------
 # Do *not* seed CONFIG_BUILD_LOG here.  It looks like the answer -- OpenWrt writes
 # each sub-build's output to logs/ when it is set, which is what the log upload and
@@ -727,6 +731,10 @@ if [ -d "$BIN" ]; then
 		ls -l "$BIN"/openwrt-imagebuilder-*.tar.zst 2>/dev/null \
 			|| echo "    (no Image Builder tarball found -- check CONFIG_IB)"
 	fi
+	# No image with a package that has a known hole (docs/security-2026-12.md).
+	for m in "$BIN"/*.manifest; do
+		[ ! -s "$m" ] || "$REPO/scripts/check-security.sh" "$m"
+	done
 else
 	echo "!! $BIN does not exist -- the build did not produce target output" >&2
 	exit 1

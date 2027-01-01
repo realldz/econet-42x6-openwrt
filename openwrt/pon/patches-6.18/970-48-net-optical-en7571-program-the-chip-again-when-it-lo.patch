@@ -1,0 +1,175 @@
+From f78d86bd8f3a464f28428df1f2f76e6c29f3e3c4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:07:45 +0700
+Subject: [PATCH 48/48] net: optical: en7571: program the chip again when it lost its
+ settings
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The EN7571 is programmed once, when the driver starts. Afterwards the driver
+only notices a failed I2C transfer. A chip that resets by itself and still
+answers stays as it is: the periodic APD update writes the DAC code, but not
+the bit that switches the bias on. The receiver is then deaf until the next
+boot, while debugfs goes on reporting the APD voltage that was calculated.
+
+Read the code and the enable bit back once a second, and program the chip
+from the start when they are gone, which leaves the laser off as after a
+failed transfer. Do so three times at most, and only if the registers read
+back right after they were written. Show the registers of the receive side
+and the reference of the power measurement in debugfs.
+
+Found by reading and reproduced in simulation. Whether a board ever does
+this is not known.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/optical/airoha/en7571.h      |  6 +++
+ drivers/net/optical/airoha/en7571_main.c | 54 +++++++++++++++++++++++-
+ drivers/net/optical/airoha/en7571_txrx.c |  1 +
+ 3 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/optical/airoha/en7571.h b/drivers/net/optical/airoha/en7571.h
+index 4f128a9..e40f9c4 100644
+--- a/drivers/net/optical/airoha/en7571.h
++++ b/drivers/net/optical/airoha/en7571.h
+@@ -32,6 +32,7 @@
+ #define EN7571_ROGUE_STRIKES		3	/* rogue latches before TX is locked */
+ #define EN7571_ROGUE_FORGET_SECS	3600	/* without a strike before starting over */
+ #define EN7571_RECOVER_SECS		5	/* between attempts after an I2C failure */
++#define EN7571_LOST_MAX			3	/* programmed again this often at most */
+ 
+ /*
+  * Per-device state for one EN7571 LDDLA controller.  The shared airoha_lddla
+@@ -108,6 +109,11 @@ struct en7571_priv {
+ 	unsigned long rogue_last;	/* last rogue strike */
+ 	u32 tx_faults, rogues;		/* times the chip set these latches */
+ 
++	/* See en7571_settings_lost() */
++	u8 apd_code;			/* last APD DAC code written */
++	bool apd_watch;			/* the APD settings read back as written */
++	u32 lost;			/* times the chip lost its settings */
++
+ 	/* Free-running 1 Hz tick counter. */
+ 	u32 cnt;
+ };
+diff --git a/drivers/net/optical/airoha/en7571_main.c b/drivers/net/optical/airoha/en7571_main.c
+index 79e28d2..82954c1 100644
+--- a/drivers/net/optical/airoha/en7571_main.c
++++ b/drivers/net/optical/airoha/en7571_main.c
+@@ -119,6 +119,15 @@ static void en7571_load_config(struct en7571_priv *priv)
+ 						 : EN7571_T_APD_DEFAULT;
+ }
+ 
++/* Whether the APD bias is on, at the last code written. An error counts as on. */
++static bool en7571_apd_as_written(struct en7571_priv *priv)
++{
++	u8 b[2];
++
++	return lddla_rd(&priv->lddla, EN7571_APD_DAC_CODE, b, 2) ||
++	       (b[0] == priv->apd_code && b[1] & EN7571_APD_CONTROL_ENABLE);
++}
++
+ /**
+  * en7571_init() - bring the EN7571 up from the calibration blob.
+  * @priv: device
+@@ -210,6 +219,14 @@ int en7571_init(struct en7571_priv *priv)
+ 	en7571_config(priv);
+ 	priv->lddla.ready = priv->lddla.bob_valid;
+ 
++	priv->apd_watch = false;
++	if (priv->lddla.pon_mode == EN7571_PON_GPON) {
++		priv->apd_watch = en7571_apd_as_written(priv);
++		if (!priv->apd_watch)
++			dev_warn(priv->lddla.dev,
++				 "EN7571 APD settings do not read back, the receiver may be deaf\n");
++	}
++
+ 	/* Not every step reports errors. en7571_recover() starts over. */
+ 	if (priv->lddla.i2c_errors != errors) {
+ 		priv->lddla.i2c_failed = true;
+@@ -359,6 +376,32 @@ static bool en7571_rogue_strike(struct en7571_priv *priv)
+ 
+ static void en7571_set_defaults(struct en7571_priv *priv);
+ 
++/*
++ * A chip that resets by itself, after a dip of its supply for example, still
++ * answers on the bus. Without the APD bias the receiver is deaf, and the
++ * periodic update writes only the code, not the enable bit. Look at both, and
++ * have the chip programmed again. Give up if that does not last, rather than
++ * interrupt the link over and over.
++ */
++static bool en7571_settings_lost(struct en7571_priv *priv)
++{
++	struct airoha_lddla *lddla = &priv->lddla;
++
++	if (!priv->apd_watch || en7571_apd_as_written(priv) ||
++	    en7571_apd_as_written(priv))
++		return false;
++
++	priv->apd_watch = false;
++	if (++priv->lost > EN7571_LOST_MAX) {
++		dev_err(lddla->dev, "EN7571 lost its settings again, leaving it alone\n");
++		return false;
++	}
++	dev_warn(lddla->dev, "EN7571 lost its settings, programming it again\n");
++	/* As after a failed transfer: TX stays off until that is done. */
++	lddla->i2c_failed = true;
++	return true;
++}
++
+ /*
+  * The state of the chip is unknown after a failed transfer. Once it answers
+  * again, program it from the start, which leaves the laser off. TX_DISABLE is
+@@ -398,7 +441,7 @@ static void en7571_tick_work(struct work_struct *work)
+ 
+ 	/* If a diagnostic path is holding the lock, skip this tick. */
+ 	if (!lddla_lock(&priv->lddla)) {
+-		if (priv->lddla.i2c_failed)
++		if (priv->lddla.i2c_failed || en7571_settings_lost(priv))
+ 			en7571_recover(priv);
+ 		else
+ 			en7571_tick(priv);
+@@ -603,6 +646,7 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
+ 	u32 pwr_ctrl9 = 0, pwr_ctrld = 0;
+ 	u32 p0_cs2 = 0, p0_cs3 = 0, p1_cs2 = 0, p1_cs3 = 0;
+ 	u32 tgen = 0, dummy = 0, safe = 0;
++	u32 apd = 0, ovp = 0, la = 0;
+ 
+ 	lddla_rd32(lddla, EN7571_PWR_LIMITER_0, &limiter0);
+ 	lddla_rd32(lddla, EN7571_PWR_LIMITER_2, &limiter2);
+@@ -616,6 +660,9 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
+ 	lddla_rd32(lddla, EN7571_T1DELAY, &tgen);
+ 	lddla_rd32(lddla, EN7571_DUMMY, &dummy);
+ 	lddla_rd32(lddla, EN7571_SAFE_PROTECT, &safe);
++	lddla_rd32(lddla, EN7571_APD_DAC_CODE, &apd);
++	lddla_rd32(lddla, EN7571_APD_OVP_LATCH, &ovp);
++	lddla_rd32(lddla, EN7571_LA_PWD, &la);
+ 
+ 	seq_printf(s, "version:     %d\n", EN7571_VERSION);
+ 	seq_printf(s, "silicon rev: %d\n", priv->ver);
+@@ -649,6 +696,11 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
+ 		   p1_cs2, p1_cs3);
+ 	seq_printf(s, "raw burst:   tgen=0x%08x dummy=0x%08x safe=0x%08x\n",
+ 		   tgen, dummy, safe);
++	seq_printf(s, "raw receive: apd=0x%08x (code 0x%02x written) ovp=0x%08x la=0x%08x\n",
++		   apd, priv->apd_code, ovp, la);
++	seq_printf(s, "rssi:        vref=%d v=%d current=%d\n",
++		   priv->rssi_vref, priv->rssi_v, priv->rssi_current);
++	seq_printf(s, "settings:    lost %u times\n", priv->lost);
+ 	seq_printf(s, "latches:     tx_fault=%u rogue=%u strikes=%u\n",
+ 		   priv->tx_faults, priv->rogues, lddla->rogue_clear_count);
+ }
+diff --git a/drivers/net/optical/airoha/en7571_txrx.c b/drivers/net/optical/airoha/en7571_txrx.c
+index d68394d..603e986 100644
+--- a/drivers/net/optical/airoha/en7571_txrx.c
++++ b/drivers/net/optical/airoha/en7571_txrx.c
+@@ -608,6 +608,7 @@ void en7571_apd_init(struct en7571_priv *priv)
+ 
+ void en7571_apd_write(struct en7571_priv *priv, u8 code)
+ {
++	priv->apd_code = code;
+ 	lddla_wr8(&priv->lddla, EN7571_APD_DAC_CODE, code);
+ }
+ 

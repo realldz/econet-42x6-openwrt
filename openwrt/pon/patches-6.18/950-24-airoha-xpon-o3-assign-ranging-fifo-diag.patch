@@ -1,0 +1,105 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha-xpon: diagnostic O3 Assign_ONU-ID, Ranging_Time, and FIFO IRQ counters
+
+Strictly diagnostic read-only counters for live O3 root-cause isolation:
+- Tracks Assign_ONU-ID progression through gpon_fastpath_assign_onu_id()
+  (assign -> bcast -> o3 -> match -> fast) plus Ranging_Time (range_seen)
+  and PLOAM RX queue totals/drops (rx_ploam, dropped).
+- Tracks INT_FIFO_ERR occurrences in raw IRQ status vs masked IRQ status
+  (fifo_raw, fifo_masked) without altering the existing W1C ACK semantics.
+- Reports cumulative counts via rate-limited dev_info_ratelimited() on
+  GPON SN events (zero printing in hard IRQ, zero new MMIO accesses,
+  zero changes to optical/R10/laser/guard logic).
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -469,6 +469,14 @@
+ 	u32			ploam_rx_drops;
+ 	u32			ploam_rx_messages;
+ 	u32			assign_onu_fastpath;
++	/* Cumulative O3/O4 & FIFO diagnostic counters (read-only telemetry). */
++	atomic_t		diag_assign_seen;
++	atomic_t		diag_assign_bcast;
++	atomic_t		diag_assign_o3;
++	atomic_t		diag_assign_match;
++	atomic_t		diag_range_seen;
++	atomic_t		diag_fifo_raw;
++	atomic_t		diag_fifo_masked;
+ 
+ 	/* BER measurement timer */
+ 	struct timer_list	ber_timer;
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1354,16 +1354,28 @@
+ static void gpon_fastpath_assign_onu_id(struct xpon_priv *priv,
+ 					const struct ploam_msg *msg)
+ {
++	u8 onu_hdr = msg->value[0] >> 24;
++	u8 msg_id = (msg->value[0] >> 16) & 0xff;
+ 	u8 msg_sn[8];
+ 	u8 onu_id;
+ 
+-	if ((msg->value[0] >> 24) != PLOAM_ONU_BCAST ||
+-	    ((msg->value[0] >> 16) & 0xff) != PLOAM_DOWN_ASSIGN_ONU_ID)
++	if (msg_id == PLOAM_DOWN_RANGING_TIME) {
++		atomic_inc(&priv->diag_range_seen);
+ 		return;
++	}
++
++	if (msg_id != PLOAM_DOWN_ASSIGN_ONU_ID)
++		return;
++
++	atomic_inc(&priv->diag_assign_seen);
++	if (onu_hdr != PLOAM_ONU_BCAST)
++		return;
++	atomic_inc(&priv->diag_assign_bcast);
+ 
+ 	if ((gpon_read(priv, GPON_ACTIVATION_ST) & 0x7) !=
+ 	    GPON_O3_SERIAL_NUMBER)
+ 		return;
++	atomic_inc(&priv->diag_assign_o3);
+ 
+ 	msg_sn[0] = msg->value[0];
+ 	msg_sn[1] = msg->value[1] >> 24;
+@@ -1375,6 +1387,7 @@
+ 	msg_sn[7] = msg->value[2] >> 8;
+ 	if (memcmp(msg_sn, priv->hw_sn, sizeof(msg_sn)))
+ 		return;
++	atomic_inc(&priv->diag_assign_match);
+ 
+ 	onu_id = (msg->value[0] >> 8) & ONU_ID_MASK;
+ 
+@@ -2941,6 +2954,12 @@
+ 	if (!raw)
+ 		return;
+ 
++	if (raw & INT_FIFO_ERR) {
++		atomic_inc(&priv->diag_fifo_raw);
++		if (!(enabled & INT_FIFO_ERR))
++			atomic_inc(&priv->diag_fifo_masked);
++	}
++
+ 	/* G_INT_STATUS is W1C; acknowledge the complete hardware snapshot. */
+ 	gpon_write(priv, GPON_INT_STATUS, raw);
+ 
+@@ -3397,6 +3416,18 @@
+ 				 gpon_read(priv, GPON_DBG_DLY),
+ 				 gpon_read(priv, GPON_DBG_TX_SYNC_OFFSET),
+ 				 phy_tx_frames, phy_tx_bursts, phy_ret);
++			dev_info_ratelimited(priv->dev,
++				"GPON O3 diag: assign=%d bcast=%d o3=%d match=%d fast=%u range_seen=%d rx_ploam=%u dropped=%u fifo_raw=%d fifo_masked=%d\n",
++				atomic_read(&priv->diag_assign_seen),
++				atomic_read(&priv->diag_assign_bcast),
++				atomic_read(&priv->diag_assign_o3),
++				atomic_read(&priv->diag_assign_match),
++				READ_ONCE(priv->assign_onu_fastpath),
++				atomic_read(&priv->diag_range_seen),
++				READ_ONCE(priv->ploam_rx_messages),
++				READ_ONCE(priv->ploam_rx_drops),
++				atomic_read(&priv->diag_fifo_raw),
++				atomic_read(&priv->diag_fifo_masked));
+ 		}
+ 
+ 		if (active & INT_DYING_GASP) {

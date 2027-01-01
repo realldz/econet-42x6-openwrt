@@ -3,13 +3,13 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=omci-agent
-PKG_VERSION:=0.9.1
+PKG_VERSION:=0.10.0
 # r2 (2026-10-11): UAPI v13 -> v14. The fork's vendored copy is v13 while the
 # kernel this target builds is v14, so on the board
 # `ubus call omci.agent family` reported compatible:false and every other
 # method failed with Unknown error. This header is synchronised from
 # omci/uapi/linux/omci.h by omci/apply-omci.sh (do not hand-edit here).
-PKG_RELEASE:=2
+PKG_RELEASE:=1
 PKG_MAINTAINER:=Matheus Sampaio Queiroga <srherobrine20@gmail.com>
 PKG_LICENSE:=GPL-2.0-only
 
@@ -20,7 +20,7 @@ define Package/omci-agent
   CATEGORY:=Utilities
   SUBMENU:=Airoha
   TITLE:=Native ucode userspace control plane for Linux OMCI
-  DEPENDS:=+ucode +libucode +ucode-mod-ubus +ucode-mod-uci +ucode-mod-uloop +rpcd +rpcd-mod-ucode +libuci +libubus
+  DEPENDS:=+ucode +libucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +ucode-mod-uloop +rpcd +rpcd-mod-ucode +libuci +libubus
 endef
 
 define Package/omci-agent/description
@@ -57,6 +57,13 @@ define Package/omci-agent/install
 
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) ./files/usr/sbin/omcictl $(1)/usr/sbin/omcictl
+	$(INSTALL_BIN) ./files/usr/sbin/omci-iphost $(1)/usr/sbin/omci-iphost
+
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/etc/init.d/omci-iphost $(1)/etc/init.d/omci-iphost
+
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d
+	$(CP) ./files/usr/share/nftables.d/. $(1)/usr/share/nftables.d/
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/etc/config/omci $(1)/etc/config/omci

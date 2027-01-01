@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:09:41 +0700
+Subject: [PATCH] net: airoha: xpon: acknowledge the dying gasp interrupt of
+ EN7523
+
+The vendor firmware sets the status bit in the SCU on this SoC too. Without
+that the level interrupt keeps firing for as long as the supply lasts, and
+none of the messages get out. A plain regmap_set_bits() does not write a bit
+that already reads as 1, so the bit was not cleared on the other SoCs either.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 6b05252..1f6b800 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -3794,11 +3794,13 @@ static irqreturn_t gpon_dying_gasp_isr(int irq, void *data)
+ 	/*
+ 	 * Acknowledge the event in the SCU, as the vendor driver does, also
+ 	 * when it is ignored: a supply dip the board rides out would leave it
+-	 * latched otherwise.
++	 * latched otherwise. A 1 clears the bit, so write it although it
++	 * already reads as 1.
+ 	 */
+ 	if (priv->match_data->scu_dying_gasp_status)
+-		regmap_set_bits(priv->scu, XPON_SCU_DYING_GASP,
+-				XPON_SCU_DYING_GASP_STATUS);
++		regmap_write_bits(priv->scu, XPON_SCU_DYING_GASP,
++				  XPON_SCU_DYING_GASP_STATUS,
++				  XPON_SCU_DYING_GASP_STATUS);
+ 
+ 	if (!READ_ONCE(priv->mac_enabled))
+ 		return IRQ_HANDLED;
+@@ -5296,6 +5298,7 @@ static const struct airoha_xpon_match_data en7523_xpon_data = {
+ 	.gpon_reset_on_start = true,
+ 	.gpon_rearm_tx_on_overhead = true,
+ 	.gpon_has_mpi = true,
++	.scu_dying_gasp_status = true,
+ };
+ 
+ static const struct airoha_xpon_match_data en751221_xpon_data = {

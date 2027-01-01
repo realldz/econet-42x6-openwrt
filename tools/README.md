@@ -25,6 +25,15 @@ root, for example `python tools/ub_uart.py peek --sec 5`.
 | `tools/dts_vs_image.py` | Offline: check that a `.dts` in this repository is the one that was compiled into an image. Parses the DTB out of the FIT without `dtc` and compares every node and property the `.dts` declares, cell by cell, so a board file that drifted from the build is caught instead of believed. |
 | `tools/mt7916_eeprom_mac.py` | Write your unit's MAC into the MT7916 default eeprom blob, so the driver stops using a random address every boot (Image Builder images; the sysupgrade image reads the MAC from the U-Boot environment instead). Inspect-only with `--show`. |
 
+Three test benches run without a board:
+
+| Tool | Purpose |
+|---|---|
+| [`tools/ponsim/`](ponsim/README.md) | The GPON, PHY, EN7571 and OMCI drivers of `openwrt/pon` in User-Mode Linux against simulated hardware and an OLT. |
+| [`tools/twin/`](twin/README.md) | A complete sysupgrade image in the EN7523 QEMU model with an OLT on the fibre: activation, traffic, faults, emergency stop, upgrade and way back. |
+| `tools/test_gpon_service.py` | `/etc/init.d/gpon`, its hotplug script and `gpon-report` against a made-up root directory. |
+| `tools/test_omci_iphost.py` | `omci-iphost` against a made-up MIB, netifd and nft. Needs the `ucode` of the build tree (`staging_dir/hostpkg`), so it is not part of the lint workflow. |
+
 ## Serial port and baud rate
 
 `ub_uart.py`, `ub_push.py`, `ub_paste.py` and `ub_cc.py` all take `--port` (default

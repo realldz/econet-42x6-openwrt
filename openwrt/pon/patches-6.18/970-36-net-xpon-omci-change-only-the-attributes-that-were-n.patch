@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:37:43 +0700
+Subject: [PATCH] net: xpon: omci: change only the attributes that were named
+
+OMCI_CMD_MIB_SET takes a mask, but what was not in it was set to 0. Keep the
+values that the managed entity has.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ net/xpon/omci/agent.c     | 22 ++++++++++++++++++++++
+ net/xpon/omci/omci_test.c | 23 +++++++++++++++++++++++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/net/xpon/omci/agent.c b/net/xpon/omci/agent.c
+index e21ff13..0ff6561 100644
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -5105,6 +5105,23 @@ int omci_agent_mib_get(struct omci_device *odev, u16 class_id, u16 entity_id,
+ 	return ret;
+ }
+ 
++/* Attributes that are not in the mask of @local keep the value they have. */
++static void omci_mib_merge(const struct omci_me_desc *desc,
++			   struct omci_mib_object *local,
++			   const struct omci_mib_object *stored)
++{
++	unsigned int i, offset = 0;
++
++	for (i = 0; i < desc->num_attrs; offset += desc->attrs[i++].len)
++		if (!(local->attr_mask & OMCI_ATTR_MASK(i)))
++			memcpy(local->data + offset, stored->data + offset,
++			       desc->attrs[i].len);
++	local->olt_g = stored->olt_g;
++	local->vlan_filter = stored->vlan_filter;
++	local->extended_vlan = stored->extended_vlan;
++	local->arc_until = stored->arc_until;
++}
++
+ int omci_agent_mib_set(struct omci_device *odev,
+ 		       const struct omci_mib_object *object)
+ {
+@@ -5125,6 +5142,9 @@ int omci_agent_mib_set(struct omci_device *odev,
+ 		ret = -ENOENT;
+ 		goto unlock;
+ 	}
++	stored = omci_mib_lookup(agent, local->class_id, local->entity_id);
++	if (desc && stored && ~local->attr_mask & omci_me_attr_mask(desc))
++		omci_mib_merge(desc, local, stored);
+ 	local->origin = OMCI_MIB_ORIGIN_LOCAL;
+ 	local->owner_profile = desc && (desc->flags & OMCI_ME_F_VENDOR) ?
+ 		agent->profile_effective : OMCI_OLT_PROFILE_UNSPEC;
+@@ -5137,6 +5157,8 @@ int omci_agent_mib_set(struct omci_device *odev,
+ 	    local->attr_mask & OMCI_EXT_VLAN_TABLE_MASK)
+ 		omci_ext_vlan_update_rule(&local->extended_vlan,
+ 					  local->data + 8);
++	if (stored)
++		local->attr_mask |= stored->attr_mask;
+ 
+ 	ret = omci_mib_store_locked(agent, local);
+ 	if (ret)
+diff --git a/net/xpon/omci/omci_test.c b/net/xpon/omci/omci_test.c
+index 22a30ad..70c6d4c 100644
+--- a/net/xpon/omci/omci_test.c
++++ b/net/xpon/omci/omci_test.c
+@@ -897,6 +897,28 @@ static void test_multicast_gem(struct kunit *test)
+ 	KUNIT_EXPECT_TRUE(test, test_bit(600, t->gems));
+ }
+ 
++/* From user space, an attribute at a time */
++static void test_local_set(struct kunit *test)
++{
++	struct omci_test *t = test->priv;
++	struct omci_mib_object *object;
++	struct reply *r;
++
++	object = kunit_kzalloc(test, sizeof(*object), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, object);
++	object->class_id = OMCI_CLASS_IP_HOST_CONFIG;
++	object->attr_mask = OMCI_ATTR_MASK(1);
++	memset(object->data + 1, 7, 6);
++	KUNIT_ASSERT_EQ(test, omci_agent_mib_set(t->odev, object), 0);
++	object->attr_mask = OMCI_ATTR_MASK(3);
++	memset(object->data, 9, 36);
++	KUNIT_ASSERT_EQ(test, omci_agent_mib_set(t->odev, object), 0);
++	r = get(t, OMCI_CLASS_IP_HOST_CONFIG, 0,
++		OMCI_ATTR_MASK(1) | OMCI_ATTR_MASK(3));
++	KUNIT_EXPECT_EQ(test, r->data[3], 7);
++	KUNIT_EXPECT_EQ(test, r->data[9], 9);
++}
++
+ /* ---- Anything at all ---- */
+ 
+ static void fuzz(struct kunit *test, bool permissive)
+@@ -1041,6 +1063,7 @@ static struct kunit_case omci_test_cases[] = {
+ 	KUNIT_CASE(test_vlan_tagging),
+ 	KUNIT_CASE(test_preview_table),
+ 	KUNIT_CASE(test_multicast_gem),
++	KUNIT_CASE(test_local_set),
+ 	KUNIT_CASE_SLOW(test_fuzz_strict),
+ 	KUNIT_CASE_SLOW(test_fuzz_permissive),
+ 	{}

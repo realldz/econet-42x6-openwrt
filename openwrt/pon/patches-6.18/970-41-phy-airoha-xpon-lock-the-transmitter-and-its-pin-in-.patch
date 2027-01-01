@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:28:26 +0700
+Subject: [PATCH 41/46] phy: airoha: xpon: lock the transmitter and its pin in
+ one step
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A caller of airoha_xpon_phy_set_tx_enable() that was past the check when
+.shutdown came released TX_DISABLE for some microseconds before it looked at
+the flag again. Change the flags and the pin under one spinlock instead.
+
+A panic and an emergency restart do not call .shutdown: switch the
+transmitter off from a panic notifier and a restart handler as well. A CPU
+that hangs with interrupts off remains without either.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/phy/airoha/phy-airoha-xpon.c | 121 +++++++++++++++++++++------
+ 1 file changed, 95 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 53e0d25..a146e58 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -18,10 +18,12 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/panic_notifier.h>
+ #include <linux/phy/phy.h>
+ #include <linux/phy/phy-airoha-xpon.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/workqueue.h>
+@@ -274,6 +276,10 @@ struct airoha_xpon_phy {
+ 	unsigned int irq_count;
+ 	unsigned long irq_window;
+ 	unsigned long flags;
++	/* TX_DISABLE changes together with the two flags that keep it asserted. */
++	spinlock_t tx_lock;
++	struct notifier_block panic_nb;
++	struct notifier_block restart_nb;
+ 	/* Light outside a burst: the transmitter stays off until a reload. */
+ 	bool rogue;
+ 	/* The system goes down: off, whatever the MAC driver still asks for. */
+@@ -1117,21 +1123,78 @@ static void airoha_xpon_phy_dump_locked(struct airoha_xpon_phy *priv,
+ 	}
+ }
+ 
+-static void
++/*
++ * The only place that drives TX_DISABLE. Returns false if the transmitter was
++ * asked for but stays off. The flags and the pin change under one lock, so not
++ * even a short pulse gets out once the transmitter is locked.
++ */
++static bool
+ airoha_xpon_phy_set_tx_gpio(struct airoha_xpon_phy *priv, bool enable)
+ {
+-	if (!priv->tx_disable_gpio)
+-		return;
++	unsigned long flags;
+ 
+ 	/* TX_DISABLE is described using its asserted (disable) polarity. */
+-	gpiod_set_value_cansleep(priv->tx_disable_gpio, !enable);
++	if (gpiod_cansleep(priv->tx_disable_gpio)) {
++		/* No lock around this one: look at the flags again afterwards. */
++		enable = enable && !READ_ONCE(priv->rogue) &&
++			 !READ_ONCE(priv->tx_shut);
++		gpiod_set_value_cansleep(priv->tx_disable_gpio, !enable);
++		smp_mb();	/* pairs with airoha_xpon_phy_lock_tx() */
++		if (enable && (READ_ONCE(priv->rogue) ||
++			       READ_ONCE(priv->tx_shut))) {
++			gpiod_set_value_cansleep(priv->tx_disable_gpio, 1);
++			enable = false;
++		}
++		return enable;
++	}
++
++	spin_lock_irqsave(&priv->tx_lock, flags);
++	enable = enable && !priv->rogue && !priv->tx_shut;
++	gpiod_set_value(priv->tx_disable_gpio, !enable);
++	spin_unlock_irqrestore(&priv->tx_lock, flags);
++
++	return enable;
++}
++
++/* Sets one of the two flags. Any context; the pin only if it can be set there. */
++static void airoha_xpon_phy_lock_tx(struct airoha_xpon_phy *priv, bool *why)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&priv->tx_lock, flags);
++	WRITE_ONCE(*why, true);
++	if (!gpiod_cansleep(priv->tx_disable_gpio))
++		gpiod_set_value(priv->tx_disable_gpio, 1);
++	spin_unlock_irqrestore(&priv->tx_lock, flags);
++	smp_mb();	/* pairs with airoha_xpon_phy_set_tx_gpio() */
++}
++
++/*
++ * A panic and an emergency restart do not call .shutdown. The other CPUs are
++ * stopped by then, one of them perhaps with the lock held: do not wait for it.
++ */
++static void airoha_xpon_phy_last_off(struct airoha_xpon_phy *priv)
++{
++	WRITE_ONCE(priv->tx_shut, true);
++	smp_mb();	/* pairs with airoha_xpon_phy_set_tx_gpio() */
++	if (!gpiod_cansleep(priv->tx_disable_gpio))
++		gpiod_set_value(priv->tx_disable_gpio, 1);
++}
++
++static int airoha_xpon_phy_panic(struct notifier_block *nb,
++				 unsigned long event, void *data)
++{
++	airoha_xpon_phy_last_off(container_of(nb, struct airoha_xpon_phy,
++					      panic_nb));
++	return NOTIFY_DONE;
+ }
+ 
+-static bool airoha_xpon_phy_tx_locked(struct airoha_xpon_phy *priv)
++static int airoha_xpon_phy_restart(struct notifier_block *nb,
++				   unsigned long event, void *data)
+ {
+-	/* pairs with the barriers after either flag is set */
+-	smp_mb();
+-	return READ_ONCE(priv->rogue) || READ_ONCE(priv->tx_shut);
++	airoha_xpon_phy_last_off(container_of(nb, struct airoha_xpon_phy,
++					      restart_nb));
++	return NOTIFY_DONE;
+ }
+ 
+ /* For .shutdown: from here on nothing switches the transmitter on again. */
+@@ -1141,8 +1204,7 @@ void airoha_xpon_phy_shut_tx(struct phy *phy)
+ 
+ 	if (!priv)
+ 		return;
+-	WRITE_ONCE(priv->tx_shut, true);
+-	smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
++	airoha_xpon_phy_lock_tx(priv, &priv->tx_shut);
+ 	airoha_xpon_phy_set_tx_gpio(priv, false);
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_shut_tx);
+@@ -1158,20 +1220,13 @@ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable)
+ 	if (!priv)
+ 		return -ENODEV;
+ 
+-	if (enable && airoha_xpon_phy_tx_locked(priv)) {
++	if (!airoha_xpon_phy_set_tx_gpio(priv, enable) && enable) {
+ 		dev_err_ratelimited(priv->dev, "transmitter stays off: %s\n",
+ 				    READ_ONCE(priv->rogue) ?
+ 				    "it sent light outside a burst" :
+ 				    "the system goes down");
+ 		return -EACCES;
+ 	}
+-
+-	airoha_xpon_phy_set_tx_gpio(priv, enable);
+-	/* It may have been locked in the meantime. */
+-	if (enable && airoha_xpon_phy_tx_locked(priv)) {
+-		airoha_xpon_phy_set_tx_gpio(priv, false);
+-		return -EACCES;
+-	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_tx_enable);
+@@ -1256,11 +1311,7 @@ static irqreturn_t airoha_xpon_phy_isr(int irq, void *data)
+ 
+ 	if ((pma & XPON_PMA_INT_ROGUE) && en7523_rogue_ns &&
+ 	    !READ_ONCE(priv->rogue)) {
+-		WRITE_ONCE(priv->rogue, true);
+-		smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
+-		if (priv->tx_disable_gpio &&
+-		    !gpiod_cansleep(priv->tx_disable_gpio))
+-			gpiod_set_value(priv->tx_disable_gpio, 1);
++		airoha_xpon_phy_lock_tx(priv, &priv->rogue);
+ 		airoha_xpon_phy_rmw(priv, XPON_PMA_ROGUE_CTRL,
+ 				    XPON_PMA_ROGUE_ENABLE, 0);
+ 		dev_crit(priv->dev,
+@@ -2379,6 +2430,7 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 	mutex_init(&priv->lifecycle_lock);
+ 	spin_lock_init(&priv->counter_lock);
+ 	spin_lock_init(&priv->event_lock);
++	spin_lock_init(&priv->tx_lock);
+ 	INIT_DELAYED_WORK(&priv->ready_work, airoha_xpon_phy_ready_work);
+ 
+ 	/*
+@@ -2453,6 +2505,13 @@ static int airoha_xpon_phy_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, PTR_ERR(provider),
+ 				     "failed to register xPON PHY provider\n");
+ 
++	priv->panic_nb.notifier_call = airoha_xpon_phy_panic;
++	priv->panic_nb.priority = INT_MAX;
++	atomic_notifier_chain_register(&panic_notifier_list, &priv->panic_nb);
++	priv->restart_nb.notifier_call = airoha_xpon_phy_restart;
++	priv->restart_nb.priority = 255;
++	register_restart_handler(&priv->restart_nb);
++
+ 	dev_info(dev, "%s xPON PHY registered at %pR\n", soc->name, res);
+ 	return 0;
+ }
+@@ -2519,8 +2578,9 @@ static void airoha_xpon_phy_shutdown(struct platform_device *pdev)
+ 
+ 	if (!priv)
+ 		return;
+-	WRITE_ONCE(priv->tx_shut, true);
+-	smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
++	/* First, and without a mutex that a stuck worker could hold. */
++	airoha_xpon_phy_lock_tx(priv, &priv->tx_shut);
++	airoha_xpon_phy_set_tx_gpio(priv, false);
+ 	mutex_lock(&priv->lifecycle_lock);
+ 	WRITE_ONCE(priv->powered, false);
+ 	priv->initialized = false;
+@@ -2537,9 +2597,18 @@ static void airoha_xpon_phy_shutdown(struct platform_device *pdev)
+ 	mutex_unlock(&priv->lifecycle_lock);
+ }
+ 
++static void airoha_xpon_phy_remove(struct platform_device *pdev)
++{
++	struct airoha_xpon_phy *priv = platform_get_drvdata(pdev);
++
++	unregister_restart_handler(&priv->restart_nb);
++	atomic_notifier_chain_unregister(&panic_notifier_list, &priv->panic_nb);
++	airoha_xpon_phy_shutdown(pdev);
++}
++
+ static struct platform_driver airoha_xpon_phy_driver = {
+ 	.probe = airoha_xpon_phy_probe,
+-	.remove = airoha_xpon_phy_shutdown,
++	.remove = airoha_xpon_phy_remove,
+ 	.shutdown = airoha_xpon_phy_shutdown,
+ 	.driver = {
+ 		.name = "airoha-xpon-phy",

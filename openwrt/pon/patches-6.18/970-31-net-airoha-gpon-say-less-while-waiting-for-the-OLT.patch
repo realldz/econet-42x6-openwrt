@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:51:45 +0700
+Subject: [PATCH] net: airoha: gpon: say less while waiting for the OLT
+
+An OLT asks for serial numbers and repeats Extended_Burst_Length for ever.
+Each time the driver wrote two lines, also in O7 and with the serial number
+in one of them, so the messages of the start were soon gone from the kernel
+log. Report the serial number exchange at most every 30 s, only in O3 and
+without the number, and the burst length when it changes.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 20 +++++++++++---------
+ drivers/net/ethernet/airoha/airoha_xpon.h |  1 +
+ drivers/phy/airoha/phy-airoha-xpon.c      | 11 +++++++++--
+ 3 files changed, 21 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index d047bda..af67c70 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -3694,25 +3694,25 @@ static void gpon_irq_work_fn(struct work_struct *work)
+ 		gpon_process_ploam_queue(priv);
+ 
+ 		/*
+-		 * Keep the serial-number diagnostics compact: one line only when
+-		 * the MAC receives a serial grant, sends Serial_Number_ONU, or
+-		 * crosses the serial-request threshold.
++		 * An OLT asks for serial numbers all the time. Report now and
++		 * then, and only while this ONU waits to be found; the serial
++		 * number itself stays out of the log.
+ 		 */
+ 		if (active & (INT_SN_REQ_RECV | INT_SN_ONU_SEND_O3 |
+-			      INT_SN_REQ_CRS)) {
++			      INT_SN_REQ_CRS) &&
++		    ploam_get_state(priv->ploam) == GPON_O3_SERIAL_NUMBER &&
++		    __ratelimit(&priv->sn_diag_rs)) {
+ 			sn_cfg = gpon_read(priv, GPON_SN_MSG_CFG);
+ 			phy_ret = airoha_xpon_phy_get_gpon_tx_counters(
+ 				priv->phy, &phy_tx_frames, &phy_tx_bursts);
+-			dev_info_ratelimited(priv->dev,
+-				"GPON SN event: irq=%#08x cfg=%#010x threshold=%lu tx_power=%lu random_delay=%lu rsp=%#06x act=%u serial=%#010x/%#010x guard=%#010x type12=%#010x type3=%#010x pre_delay=%#010x dbg_dly=%#010x tx_sync=%#010x phy_tx=%#010x/%#010x phy_ret=%d\n",
++			dev_info(priv->dev,
++				"GPON SN event: irq=%#08x cfg=%#010x threshold=%lu tx_power=%lu random_delay=%lu rsp=%#06x act=%u guard=%#010x type12=%#010x type3=%#010x pre_delay=%#010x dbg_dly=%#010x tx_sync=%#010x phy_tx=%#010x/%#010x phy_ret=%d\n",
+ 				 active, sn_cfg,
+ 				 FIELD_GET(SN_MSG_CFG_SN_REQ_THR_MASK, sn_cfg),
+ 				 FIELD_GET(SN_MSG_CFG_TX_POWER_MODE_MASK, sn_cfg),
+ 				 FIELD_GET(SN_MSG_CFG_RANDOM_DELAY_MASK, sn_cfg),
+ 				 gpon_read(priv, GPON_RSP_TIME),
+ 				 gpon_read(priv, GPON_ACTIVATION_ST) & 0x7,
+-				 gpon_read(priv, GPON_VENDOR_ID),
+-				 gpon_read(priv, GPON_VS_SN),
+ 				 gpon_read(priv, GPON_PLOu_GUARD_BIT),
+ 				 gpon_read(priv, GPON_PLOu_PRMBL_TYPE1_2),
+ 				 gpon_read(priv, GPON_PLOu_PRMBL_TYPE3),
+@@ -3720,7 +3720,7 @@ static void gpon_irq_work_fn(struct work_struct *work)
+ 				 gpon_read(priv, GPON_DBG_DLY),
+ 				 gpon_read(priv, GPON_DBG_TX_SYNC_OFFSET),
+ 				 phy_tx_frames, phy_tx_bursts, phy_ret);
+-			dev_info_ratelimited(priv->dev,
++			dev_info(priv->dev,
+ 				"GPON O3 diag: assign=%d bcast=%d o3=%d match=%d fast=%u range_seen=%d rx_ploam=%u dropped=%u fifo_raw=%d fifo_masked=%d\n",
+ 				atomic_read(&priv->diag_assign_seen),
+ 				atomic_read(&priv->diag_assign_bcast),
+@@ -4846,6 +4846,8 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 	memset(priv->tcont_entity_id, 0xff, sizeof(priv->tcont_entity_id));
+ 
+ 	INIT_WORK(&priv->irq_work, gpon_irq_work_fn);
++	ratelimit_state_init(&priv->sn_diag_rs, 30 * HZ, 1);
++	ratelimit_set_flags(&priv->sn_diag_rs, RATELIMIT_MSG_ON_RELEASE);
+ 	INIT_DELAYED_WORK(&priv->to1_work, gpon_to1_work_fn);
+ 	INIT_DELAYED_WORK(&priv->to2_work, gpon_to2_work_fn);
+ 	INIT_DELAYED_WORK(&priv->restart_work, gpon_restart_work_fn);
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index 51e686c..a8a1788 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -507,6 +507,7 @@ struct xpon_priv {
+ 	spinlock_t		ploam_tx_lock;
+ 	/* Keeps the words of a downstream PLOAM together (interrupt vs poll). */
+ 	spinlock_t		ploam_rx_lock;
++	struct ratelimit_state	sn_diag_rs;
+ 	/* BIP errors, from the PHY read-and-clear counter, for REI and sysfs */
+ 	spinlock_t		bip_lock;
+ 	bool			bip_active;
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 07a5b57..11542a9 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -254,6 +254,7 @@ struct airoha_xpon_phy {
+ 	bool powered;
+ 	bool ready_reported;
+ 	bool ext_preamble_mmio_verified;
++	u32 ext_preamble_told;	/* what the log says already */
+ 
+ 	/* EN7523: oscillators programmed for the crystal */
+ 	bool pma_ncpo;
+@@ -925,7 +926,7 @@ int airoha_xpon_phy_set_gpon_extended_preamble(struct phy *phy,
+ 	struct airoha_xpon_phy_scu_diag diag;
+ 	struct airoha_xpon_phy *priv;
+ 	const char *reason = "ok";
+-	u32 mask, val, regval = 0;
++	u32 mask, val, told, regval = 0;
+ 	bool programmed;
+ 	int ret;
+ 
+@@ -945,14 +946,20 @@ int airoha_xpon_phy_set_gpon_extended_preamble(struct phy *phy,
+ 	programmed = airoha_xpon_phy_write_ext_preamble_locked(priv, mask, val,
+ 							       &regval, &reason,
+ 							       &diag);
++	/* The OLT repeats its Extended_Burst_Length for ever. */
++	told = BIT(31) | (u32)programmed << 16 | o3_o4_preamble << 8 |
++	       o5_preamble;
++	swap(told, priv->ext_preamble_told);
+ 	mutex_unlock(&priv->lifecycle_lock);
+ 
++	if (told == priv->ext_preamble_told)
++		return 0;
+ 	if (programmed)
+ 		dev_info(priv->dev,
+ 			 "GPON PHY extended preamble PROGRAMMED: O3/O4=%u O5=%u reg=%#010x\n",
+ 			 o3_o4_preamble, o5_preamble, regval);
+ 	else
+-		dev_info_ratelimited(priv->dev,
++		dev_info(priv->dev,
+ 			 "GPON PHY extended preamble SKIPPED: O3/O4=%u O5=%u (en7523_allow=%u reason=%s scu_ok=%u ctrl0=%#010x ctrl1=%#010x ssr3=%#010x fw=%u)\n",
+ 			 o3_o4_preamble, o5_preamble,
+ 			 READ_ONCE(en7523_allow_ext_preamble), reason,

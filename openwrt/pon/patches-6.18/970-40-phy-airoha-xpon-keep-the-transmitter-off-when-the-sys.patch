@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:59:55 +0700
+Subject: [PATCH] phy: airoha: xpon: keep the transmitter off when the system
+ goes down
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+.shutdown of the MAC driver only switched the transmitter off once. Its works
+and interrupts go on until the reset, so an ONU that was registering, or had
+just found its OLT, switched it on again. In the simulation this happens within
+a few reboots. Lock it in the PHY driver, the only place that drives TX_DISABLE.
+
+Also from the first log of a vGP-42X6V1: 0x1fb00860 reads 0xdeadbeef there too,
+which is no register. Do not write to it, and do not print a bit of it. Print
+the SCU values of the bootloader and the new ones, and nothing in between.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c |  2 +
+ drivers/phy/airoha/phy-airoha-xpon.c      | 84 ++++++++++++++---------
+ include/linux/phy/phy-airoha-xpon.h       |  1 +
+ 3 files changed, 56 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 3b218f5..a97b5dd 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -5388,6 +5388,8 @@ static void airoha_xpon_shutdown(struct platform_device *pdev)
+ 
+ 	if (!priv)
+ 		return;
++	/* Works and interrupts still run and could switch it on again. */
++	airoha_xpon_phy_shut_tx(priv->phy);
+ 	airoha_xpon_tx_enable(priv, false);
+ }
+ 
+diff --git a/drivers/phy/airoha/phy-airoha-xpon.c b/drivers/phy/airoha/phy-airoha-xpon.c
+index 2061991..53e0d25 100644
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -276,6 +276,8 @@ struct airoha_xpon_phy {
+ 	unsigned long flags;
+ 	/* Light outside a burst: the transmitter stays off until a reload. */
+ 	bool rogue;
++	/* The system goes down: off, whatever the MAC driver still asks for. */
++	bool tx_shut;
+ 
+ 	/* Protects the event handler against its removal. */
+ 	spinlock_t event_lock;
+@@ -862,8 +864,8 @@ int airoha_xpon_phy_get_gpon_fec_status(struct phy *phy,
+ 	 * which is why opening the LuCI OMCI page used to hang the board.
+ 	 */
+ 	if (priv->soc->no_fec_status_reg) {
+-		dev_info_once(priv->dev,
+-			      "EN7523: skip FEC 0x021c/0x040c read (registers not decoded)\n");
++		dev_dbg_once(priv->dev,
++			     "EN7523: skip FEC 0x021c/0x040c read (registers not decoded)\n");
+ 		return -EOPNOTSUPP;
+ 	}
+ 	*downstream = airoha_xpon_phy_read(priv, XPON_RX_FEC_STATUS) &
+@@ -1106,9 +1108,10 @@ static void airoha_xpon_phy_dump_locked(struct airoha_xpon_phy *priv,
+ 
+ 		airoha_xpon_phy_sample_scu_diag(priv, &d);
+ 		dev_info_ratelimited(priv->dev,
+-			 "EN7523 SCU (%s): scu_ok=%u ctrl0=%#010x(bit10=%u) ctrl1=%#010x(bit2=%u) ssr3=%#010x fw=%u\n",
++			 "EN7523 SCU (%s): scu_ok=%u ctrl0=%#010x(%s) ctrl1=%#010x(bit2=%u) ssr3=%#010x fw=%u\n",
+ 			 stage, d.scu_valid, d.ctrl0,
+-			 !!(d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS),
++			 d.ctrl0 == EN7523_SCU_UNIMPL_SENTINEL ? "not decoded" :
++			 d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS ? "off" : "on",
+ 			 d.ctrl1, !!(d.ctrl1 & ECONET_SCU_PHY_CTRL1_DIS),
+ 			 d.ssr3, d.fw_ready);
+ 	}
+@@ -1124,6 +1127,26 @@ airoha_xpon_phy_set_tx_gpio(struct airoha_xpon_phy *priv, bool enable)
+ 	gpiod_set_value_cansleep(priv->tx_disable_gpio, !enable);
+ }
+ 
++static bool airoha_xpon_phy_tx_locked(struct airoha_xpon_phy *priv)
++{
++	/* pairs with the barriers after either flag is set */
++	smp_mb();
++	return READ_ONCE(priv->rogue) || READ_ONCE(priv->tx_shut);
++}
++
++/* For .shutdown: from here on nothing switches the transmitter on again. */
++void airoha_xpon_phy_shut_tx(struct phy *phy)
++{
++	struct airoha_xpon_phy *priv = phy ? phy_get_drvdata(phy) : NULL;
++
++	if (!priv)
++		return;
++	WRITE_ONCE(priv->tx_shut, true);
++	smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
++	airoha_xpon_phy_set_tx_gpio(priv, false);
++}
++EXPORT_SYMBOL_GPL(airoha_xpon_phy_shut_tx);
++
+ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable)
+ {
+ 	struct airoha_xpon_phy *priv;
+@@ -1135,15 +1158,17 @@ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable)
+ 	if (!priv)
+ 		return -ENODEV;
+ 
+-	if (enable && READ_ONCE(priv->rogue)) {
+-		dev_err_ratelimited(priv->dev,
+-				    "transmitter stays off: it sent light outside a burst\n");
++	if (enable && airoha_xpon_phy_tx_locked(priv)) {
++		dev_err_ratelimited(priv->dev, "transmitter stays off: %s\n",
++				    READ_ONCE(priv->rogue) ?
++				    "it sent light outside a burst" :
++				    "the system goes down");
+ 		return -EACCES;
+ 	}
+ 
+ 	airoha_xpon_phy_set_tx_gpio(priv, enable);
+-	/* The interrupt may have found it out in the meantime. */
+-	if (enable && READ_ONCE(priv->rogue)) {
++	/* It may have been locked in the meantime. */
++	if (enable && airoha_xpon_phy_tx_locked(priv)) {
+ 		airoha_xpon_phy_set_tx_gpio(priv, false);
+ 		return -EACCES;
+ 	}
+@@ -1232,6 +1257,7 @@ static irqreturn_t airoha_xpon_phy_isr(int irq, void *data)
+ 	if ((pma & XPON_PMA_INT_ROGUE) && en7523_rogue_ns &&
+ 	    !READ_ONCE(priv->rogue)) {
+ 		WRITE_ONCE(priv->rogue, true);
++		smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
+ 		if (priv->tx_disable_gpio &&
+ 		    !gpiod_cansleep(priv->tx_disable_gpio))
+ 			gpiod_set_value(priv->tx_disable_gpio, 1);
+@@ -1685,9 +1711,7 @@ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ {
+ 	bool is_gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
+ 	u32 pre_c0 = 0, pre_c1 = 0, pre_ssr3 = 0, pre_iomux = 0;
+-	u32 clr_c0 = 0, clr_c1 = 0;
+-	u32 iom_c0 = 0, iom_c1 = 0, post_iomux = 0;
+-	u32 pma_c0 = 0, pma_c1 = 0, pma_ssr3 = 0;
++	u32 post_c0 = 0, post_c1 = 0, post_ssr3 = 0, post_iomux = 0;
+ 	u32 mode;
+ 	int ret;
+ 
+@@ -1724,14 +1748,14 @@ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ 		return dev_err_probe(priv->dev, ret,
+ 				     "failed to clear EN7523 SCU PHY_CTRL1\n");
+ 
+-	ret = regmap_clear_bits(priv->scu, ECONET_SCU_PHY_CTRL0,
+-				ECONET_SCU_PHY_CTRL0_DIS);
+-	if (ret)
+-		return dev_err_probe(priv->dev, ret,
+-				     "failed to clear EN7523 SCU PHY_CTRL0\n");
+-
+-	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &clr_c0);
+-	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &clr_c1);
++	/* Two boards read the sentinel here: no register, nothing to clear. */
++	if (pre_c0 != EN7523_SCU_UNIMPL_SENTINEL) {
++		ret = regmap_clear_bits(priv->scu, ECONET_SCU_PHY_CTRL0,
++					ECONET_SCU_PHY_CTRL0_DIS);
++		if (ret)
++			return dev_err_probe(priv->dev, ret,
++					     "failed to clear EN7523 SCU PHY_CTRL0\n");
++	}
+ 
+ 	/*
+ 	 * IOMUX_CTRL_3 (0x218) lives in NP-SCU (0x1fa20000), NOT SCU (0x1fb00000).
+@@ -1746,9 +1770,6 @@ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ 		regmap_read(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3, &post_iomux);
+ 	}
+ 
+-	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &iom_c0);
+-	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &iom_c1);
+-
+ 	priv->pma_ncpo = airoha_en7523_xpon_phy_wants_ncpo(priv);
+ 	priv->recovery_failures = 0;
+ 	priv->was_ready = false;
+@@ -1765,16 +1786,15 @@ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ 	else
+ 		ret = airoha_xpon_phy_configure_integrated_pma(priv);
+ 
+-	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &pma_c0);
+-	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &pma_c1);
+-	regmap_read(priv->scu, EN7523_SCU_SSR3, &pma_ssr3);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &post_c0);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &post_c1);
++	regmap_read(priv->scu, EN7523_SCU_SSR3, &post_ssr3);
+ 
+ 	dev_info_ratelimited(priv->dev,
+-		"EN7523 SCU configure: pre(c0=%#010x c1=%#010x ssr3=%#010x iomux=%#010x) post_clr(c0=%#010x c1=%#010x) post_iomux(c0=%#010x c1=%#010x iomux=%#010x) post_pma(c0=%#010x c1=%#010x ssr3=%#010x fw=%u ret=%d)\n",
+-		pre_c0, pre_c1, pre_ssr3, pre_iomux,
+-		clr_c0, clr_c1,
+-		iom_c0, iom_c1, post_iomux,
+-		pma_c0, pma_c1, pma_ssr3,
++		"EN7523 SCU configure: bootloader(ctrl0=%#010x%s ctrl1=%#010x ssr3=%#010x iomux=%#010x) now(ctrl0=%#010x ctrl1=%#010x ssr3=%#010x iomux=%#010x fw=%u ret=%d)\n",
++		pre_c0, pre_c0 == EN7523_SCU_UNIMPL_SENTINEL ? ",not decoded" : "",
++		pre_c1, pre_ssr3, pre_iomux,
++		post_c0, post_c1, post_ssr3, post_iomux,
+ 		airoha_xpon_phy_fw_ready(priv), ret);
+ 
+ 	return ret;
+@@ -2499,6 +2519,8 @@ static void airoha_xpon_phy_shutdown(struct platform_device *pdev)
+ 
+ 	if (!priv)
+ 		return;
++	WRITE_ONCE(priv->tx_shut, true);
++	smp_mb();	/* pairs with airoha_xpon_phy_tx_locked() */
+ 	mutex_lock(&priv->lifecycle_lock);
+ 	WRITE_ONCE(priv->powered, false);
+ 	priv->initialized = false;
+diff --git a/include/linux/phy/phy-airoha-xpon.h b/include/linux/phy/phy-airoha-xpon.h
+index 83a1f60..50421a6 100644
+--- a/include/linux/phy/phy-airoha-xpon.h
++++ b/include/linux/phy/phy-airoha-xpon.h
+@@ -81,6 +81,7 @@ int airoha_xpon_phy_set_gpon_oper_state(
+ 	struct phy *phy, enum airoha_xpon_phy_gpon_oper_state state);
+ int airoha_xpon_phy_set_gpon_bit_delay(struct phy *phy, u8 delay);
+ int airoha_xpon_phy_set_tx_enable(struct phy *phy, bool enable);
++void airoha_xpon_phy_shut_tx(struct phy *phy);
+ int airoha_xpon_phy_set_tx_calibration_mode(struct phy *phy, bool enable);
+ 
+ #endif /* __LINUX_PHY_AIROHA_XPON_H */

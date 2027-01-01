@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:16:27 +0700
+Subject: [PATCH] net: airoha: gpon: keep the burst overhead within 128 bytes
+
+The burst generator holds 128 bytes of guard time, preamble and delimiter.
+An OLT may ask for a type 3 preamble that does not fit any more. Shorten
+it then, as the vendor firmware does.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 16 ++++++++++++++++
+ drivers/net/ethernet/airoha/airoha_xpon.h |  5 +++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index bb5b6f8..3652a81 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1701,6 +1701,7 @@ static void gpon_cb_set_overhead(void *hw_priv,
+ 			 "failed to program GPON PHY overhead: %d\n", ret);
+ 
+ 	gpon_write(priv, GPON_PLOu_GUARD_BIT, effective_guard_bits);
++	priv->overhead_bits = effective_guard_bits + t1_pbits + t2_pbits;
+ 
+ 	/* G_PLOu_PRMBL_TYPE1_2: t1 in upper 16 bits, t2 in lower 16 bits */
+ 	prmbl = ((u32)t1_pbits << 16) | t2_pbits;
+@@ -1756,9 +1757,24 @@ static void gpon_cb_set_overhead(void *hw_priv,
+ static void gpon_cb_set_t3_preamble(void *hw_priv, u8 o3_t3, u8 o5_t3)
+ {
+ 	struct xpon_priv *priv = hw_priv;
++	unsigned int room;
+ 	u32 val;
+ 	int ret;
+ 
++	/*
++	 * The hardware holds 128 bytes of burst overhead. The vendor firmware
++	 * shortens the type 3 preamble when the OLT asks for more in all.
++	 */
++	room = GPON_OVERHEAD_MAX - (priv->overhead_bits +
++		(gpon_read(priv, GPON_PLOu_DELM_BIT) & 0xff)) / 8;
++	if (o3_t3 > room || o5_t3 > room) {
++		dev_warn(priv->dev,
++			 "GPON T3 preamble %u/%u bytes: only %u fit\n",
++			 o3_t3, o5_t3, room);
++		o3_t3 = min_t(unsigned int, o3_t3, room);
++		o5_t3 = min_t(unsigned int, o5_t3, room);
++	}
++
+ 	/*
+ 	 * G_PLOu_PRMBL_TYPE3:
+ 	 *   bit 24    ebl_en
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index bb0227a..a88273a 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -375,6 +375,8 @@ struct airoha_xpon_match_data {
+  */
+ #define GPON_PHY_GUARD_BIT_NUM	20
+ #define GPON_PHY_GUARD_BIT_NUM_EN751221	24
++/* Guard time, preambles and delimiter of a burst, in bytes */
++#define GPON_OVERHEAD_MAX		128
+ 
+ 
+ #define EPON_MAX_LLID		8
+@@ -524,6 +526,9 @@ struct xpon_priv {
+ 	u16			tcont_alloc_id[GPON_MAX_TCONT];
+ 	u16			tcont_entity_id[GPON_MAX_TCONT];
+ 
++	/* Guard time and the type 1 and 2 preambles of this OLT, in bits */
++	u16			overhead_bits;
++
+ 	/* EqD state for O5 incremental adjustment */
+ 	u32			byte_delay;
+ 	u32			bit_delay;

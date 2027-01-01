@@ -128,7 +128,6 @@ index 6120624..78ef6db 100644
 +  DEPENDS:=+kmod-xpon +kmod-xpon-omci +kmod-xpon-oam +kmod-phy-airoha-xpon +kmod-optical-frontend
 +  KCONFIG:=CONFIG_AIROHA_XPON_V1
 +  FILES:=$(LINUX_DIR)/drivers/net/ethernet/airoha/airoha-xpon.ko
-+  AUTOLOAD:=$(call AutoProbe,airoha-xpon)
 +endef
 +
 +define KernelPackage/airoha-xpon/description
@@ -136,6 +135,7 @@ index 6120624..78ef6db 100644
 + table and the GPON OMCI transport.  Requires the route-A hooks in airoha_eth
 + (patches 940-01..05); it probes from a device-tree node, so it stays idle
 + until a PON node exists.
++ /etc/init.d/gpon loads it: it activates at once, with what it is told then.
 +endef
 +
 +$(eval $(call KernelPackage,airoha-xpon))

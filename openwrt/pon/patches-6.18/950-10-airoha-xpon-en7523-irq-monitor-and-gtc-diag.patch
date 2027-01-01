@@ -1,0 +1,64 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: en7523: add GPON_DBG_RX_GTC_CNT diag and IRQ poll fallback
+
+Extend the phy_link_work_fn() MAC interrupt monitor and fallback to EN7523
+(previously gated on econet_en7528 only) and log GPON_DBG_RX_GTC_CNT (0x308),
+GPON_ACTIVATION_ST, GPON_INT_STATUS, GPON_INT_ENABLE and GPON_PLOAMd_FIFO_STS
+on PHY link transitions so downstream GTC lock and IRQ delivery are immediately
+observable on the console.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -2836,26 +2836,43 @@
+ 	if (priv->xpon)
+ 		xpon_device_report_optical(priv->xpon, ready, los);
+ 
+-	if (changed)
++	if (changed) {
+ 		dev_info(priv->dev,
+ 			 "%s digital PHY link %s: ready=%u LOS=%u\n",
+ 			 airoha_xpon_mode_name(priv->mode),
+ 			 link ? "up" : "down", ready, los);
++		if (priv->mode == AIROHA_XPON_MODE_GPON &&
++		    READ_ONCE(priv->mac_enabled))
++			dev_info(priv->dev,
++				 "GPON diag on link %s: gtc_cnt=%#010x act=%#08x int_st=%#08x int_en=%#08x ploam_fifo=%#08x\n",
++				 link ? "up" : "down",
++				 gpon_read(priv, GPON_DBG_RX_GTC_CNT),
++				 gpon_read(priv, GPON_ACTIVATION_ST),
++				 gpon_read(priv, GPON_INT_STATUS),
++				 gpon_read(priv, GPON_INT_ENABLE),
++				 gpon_read(priv, GPON_PLOAMd_FIFO_STS));
++	}
+ 
+ 	/*
+-	 * EN7528 has a standalone XPON_MAC interrupt.  Do not clear anything
+-	 * here: a pending enabled bit that survives until this poll proves that
+-	 * the MAC generated an interrupt condition but the hard IRQ path did
+-	 * not service it.
++	 * EN7528 and EN7523 both have a standalone XPON_MAC interrupt.
++	 * Poll GPON_INT_STATUS here as a safety net and diagnostic: if an
++	 * enabled interrupt bit survives until this poll, log it alongside
++	 * GPON_DBG_RX_GTC_CNT (0x308) and service it so O2->O5 can proceed.
+ 	 */
+ 	if (priv->mode == AIROHA_XPON_MODE_GPON && priv->irq >= 0 &&
+ 	    READ_ONCE(priv->mac_enabled) &&
+-	    priv->match_data->version == econet_en7528) {
++	    (priv->match_data->version == econet_en7528 ||
++	     priv->match_data->version == airoha_en7523)) {
+ 		mac_status = gpon_read(priv, GPON_INT_STATUS);
+ 		mac_enable = gpon_read(priv, GPON_INT_ENABLE);
+ 		mac_active = mac_status & mac_enable;
+-		if (mac_active)
++		if (mac_active) {
++			dev_info_ratelimited(priv->dev,
++					     "EN7523/28 IRQ poll fallback: active=%#08x raw=%#08x en=%#08x gtc_cnt=%#010x\n",
++					     mac_active, mac_status, mac_enable,
++					     gpon_read(priv, GPON_DBG_RX_GTC_CNT));
+ 			gpon_handle_irq_status(priv, mac_status, mac_enable);
++		}
+ 	}
+ 
+ 	if (link && priv->mode == AIROHA_XPON_MODE_GPON &&

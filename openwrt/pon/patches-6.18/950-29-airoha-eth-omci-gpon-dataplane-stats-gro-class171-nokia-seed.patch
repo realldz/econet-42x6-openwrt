@@ -1,0 +1,650 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] airoha-eth/omci: GPON data plane ethtool counters, EN7523 QDMA1 HW GRO default-off, Class 171/84 fixes, remove fake Nokia HGU seed
+
+1. GPON Ethernet data plane observability & software drop accounting:
+   - Add lockless atomic64 data plane counters to struct airoha_gdm_dev
+     (tx_enter, tx_oam, tx_cls_hit/miss, tx_vlan_tagged/untagged/xlate,
+     tx_qdma_enq/done/drop, per-reason drop counters, tx_busy,
+     tx_last_miss_vlan, tx_last_gem, tx_last_tcont, tx_last_queue).
+   - Implement ethtool -S (get_sset_count/get_strings/get_ethtool_stats)
+     on airoha_ethtool_ops exposing 32 HW + OAM + GPON data plane counters.
+   - Include software xPON TX drops in airoha_dev_get_stats64() so
+     classifier misses are visible in ip -s link show eth1 instead of 0.
+
+2. Disable HW GRO (NETIF_F_GRO_HW) by default on EN7523 xPON GDM2 (QDMA1):
+   - Prevents airoha_dev_open() -EBUSY ("required to disable HW GRO on
+     QDMA1") when xPON control plane already started QDMA1, while leaving
+     standard software GRO untouched.
+
+3. OMCI Class 171 & Class 84 fixes + remove synthetic Nokia HGU seeding:
+   - Log every Class 171 (Extended VLAN) rule received via SET with full
+     decoded filter/treatment fields.
+   - Log installed OMCI data services (GEM/T-CONT/ch/VLAN) at dev_info.
+   - Preserve 802.1p mapper PCP (0..7) and avoid restricting VID-only
+     Class 84 filters (pbit == 0) to PCP 0 only.
+   - Remove synthetic GEM 256/257 and VLAN 100/660 pre-seeding from
+     omci_agent_seed_nokia_locked() which collided with real OLT OMCI
+     Create (OMCI_RESULT_INSTANCE_EXISTS = 7).
+
+No hardcoded GEMs, no service filtering bypass, no fake OMCI success,
+and zero changes to R10 optical/rogue safety, AES, BIP/BER, PLOAM TX
+lock, or PHY calibration.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -672,6 +672,29 @@
+ 	bool oam;
+ };
+ 
++struct airoha_xpon_dp_stats {
++	atomic64_t tx_enter;
++	atomic64_t tx_oam;
++	atomic64_t tx_cls_hit;
++	atomic64_t tx_cls_miss;
++	atomic64_t tx_vlan_tagged;
++	atomic64_t tx_vlan_untagged;
++	atomic64_t tx_vlan_xlate;
++	atomic64_t tx_qdma_enq;
++	atomic64_t tx_qdma_done;
++	atomic64_t tx_qdma_drop;
++	atomic64_t tx_drop_stopped;
++	atomic64_t tx_drop_soc;
++	atomic64_t tx_drop_cow;
++	atomic64_t tx_drop_no_desc;
++	atomic64_t tx_drop_dma;
++	atomic64_t tx_busy;
++	atomic64_t tx_last_miss_vlan;
++	atomic64_t tx_last_gem;
++	atomic64_t tx_last_tcont;
++	atomic64_t tx_last_queue;
++};
++
+ struct airoha_gdm_dev {
+ 	struct airoha_qdma __rcu *qdma;
+ 	struct airoha_gdm_port *port;
+@@ -686,6 +709,7 @@
+ 	int nbq;
+ 
+ 	struct airoha_hw_stats stats;
++	struct airoha_xpon_dp_stats xpon_dp_stats;
+ 
+ 	struct airoha_xpon_oam_handler __rcu *xpon_oam;
+ 	atomic64_t xpon_oam_rx_packets;
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2234,6 +2234,14 @@
+ 		if (skb) {
+ 			struct netdev_queue *txq;
+ 
++			if (skb->dev) {
++				struct airoha_gdm_dev *gdev = netdev_priv(skb->dev);
++
++				if (desc_ctrl & QDMA_DESC_DROP_MASK)
++					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_drop);
++				else
++					atomic64_inc(&gdev->xpon_dp_stats.tx_qdma_done);
++			}
+ 			txq = skb_get_tx_queue(skb->dev, skb);
+ 			netdev_tx_completed_queue(txq, 1, skb->len);
+ 			dev_kfree_skb_any(skb);
+@@ -3614,7 +3622,13 @@
+ 		storage->multicast = dev->stats.rx_multicast;
+ 		storage->rx_errors = dev->stats.rx_errors;
+ 		storage->rx_dropped = dev->stats.rx_drops;
+-		storage->tx_dropped = dev->stats.tx_drops;
++		storage->tx_dropped = dev->stats.tx_drops +
++			atomic64_read(&dev->xpon_dp_stats.tx_cls_miss) +
++			atomic64_read(&dev->xpon_dp_stats.tx_drop_stopped) +
++			atomic64_read(&dev->xpon_dp_stats.tx_drop_soc) +
++			atomic64_read(&dev->xpon_dp_stats.tx_drop_cow) +
++			atomic64_read(&dev->xpon_dp_stats.tx_drop_no_desc) +
++			atomic64_read(&dev->xpon_dp_stats.tx_drop_dma);
+ 		storage->rx_crc_errors = dev->stats.rx_crc_error;
+ 		storage->rx_over_errors = dev->stats.rx_over_errors;
+ 	} while (u64_stats_fetch_retry(&dev->stats.syncp, start));
+@@ -3838,8 +3852,24 @@
+ 		}
+ 	}
+ 
+-	return airoha_eth_xpon_lookup_service(dev, vlan_valid, vlan_id,
+-					     vlan_valid, pcp, info);
++	if (vlan_valid)
++		atomic64_inc(&dev->xpon_dp_stats.tx_vlan_tagged);
++	else
++		atomic64_inc(&dev->xpon_dp_stats.tx_vlan_untagged);
++
++	if (airoha_eth_xpon_lookup_service(dev, vlan_valid, vlan_id,
++					   vlan_valid, pcp, info)) {
++		atomic64_inc(&dev->xpon_dp_stats.tx_cls_miss);
++		atomic64_set(&dev->xpon_dp_stats.tx_last_miss_vlan,
++			     vlan_valid ? vlan_id : 0xffff);
++		return -ENOENT;
++	}
++
++	atomic64_inc(&dev->xpon_dp_stats.tx_cls_hit);
++	atomic64_set(&dev->xpon_dp_stats.tx_last_gem, info->gem_port_id);
++	atomic64_set(&dev->xpon_dp_stats.tx_last_tcont, info->tcont);
++	atomic64_set(&dev->xpon_dp_stats.tx_last_queue, info->queue);
++	return 0;
+ }
+ 
+ static u8 airoha_skb_ip_version(const struct sk_buff *skb)
+@@ -3998,8 +4028,16 @@
+ 	u8 fport;
+ 
+ 	rcu_read_lock();
+-	if (unlikely(READ_ONCE(dev->xpon_tx_stopped)))
++	if (xpon_oam)
++		atomic64_inc(&dev->xpon_dp_stats.tx_oam);
++	else if (dev->flags & AIROHA_PRIV_F_XPON_MANAGED)
++		atomic64_inc(&dev->xpon_dp_stats.tx_enter);
++
++	if (unlikely(READ_ONCE(dev->xpon_tx_stopped))) {
++		if (!xpon_oam)
++			atomic64_inc(&dev->xpon_dp_stats.tx_drop_stopped);
+ 		goto error;
++	}
+ 
+ 	qdma = rcu_dereference(dev->qdma);
+ 	if (!xpon && (dev->flags & AIROHA_PRIV_F_XPON_MANAGED) &&
+@@ -4011,8 +4049,11 @@
+ 	qid = airoha_qdma_get_txq(qdma, xpon ? xpon->queue :
+ 				    skb_get_queue_mapping(skb));
+ 	if (xpon) {
+-		if (!airoha_is(qdma->eth, en7523))
++		if (!airoha_is(qdma->eth, en7523)) {
++			if (!xpon_oam)
++				atomic64_inc(&dev->xpon_dp_stats.tx_drop_soc);
+ 			goto error;
++		}
+ 
+ 		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, xpon->queue) |
+ 		       FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, xpon->tcont) |
+@@ -4039,8 +4080,10 @@
+ 
+ 	/* TSO: fill MSS info in tcp checksum field */
+ 	if (!xpon_oam && skb_is_gso(skb)) {
+-		if (skb_cow_head(skb, 0))
++		if (skb_cow_head(skb, 0)) {
++			atomic64_inc(&dev->xpon_dp_stats.tx_drop_cow);
+ 			goto error;
++		}
+ 
+ 		if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
+ 						 SKB_GSO_TCPV6)) {
+@@ -4063,8 +4106,11 @@
+ 		msg1 |= QDMA_ETH_TXMSG_NO_DROP;
+ 
+ 	q = &qdma->q_tx[qid];
+-	if (WARN_ON_ONCE(!q->ndesc))
++	if (WARN_ON_ONCE(!q->ndesc)) {
++		if (!xpon_oam)
++			atomic64_inc(&dev->xpon_dp_stats.tx_drop_no_desc);
+ 		goto error;
++	}
+ 
+ 	spin_lock_bh(&q->lock);
+ 
+@@ -4073,6 +4119,8 @@
+ 
+ 	if (q->queued + nr_frags >= q->ndesc) {
+ 		/* not enough space in the queue */
++		if (!xpon_oam)
++			atomic64_inc(&dev->xpon_dp_stats.tx_busy);
+ 		netif_tx_stop_queue(txq);
+ 		q->txq_stopped = true;
+ 		spin_unlock_bh(&q->lock);
+@@ -4102,8 +4150,11 @@
+ 			addr = dma_map_single(netdev->dev.parent, skb->data, len,
+ 					      DMA_TO_DEVICE);
+ 		}
+-		if (unlikely(dma_mapping_error(netdev->dev.parent, addr)))
++		if (unlikely(dma_mapping_error(netdev->dev.parent, addr))) {
++			if (!xpon_oam)
++				atomic64_inc(&dev->xpon_dp_stats.tx_drop_dma);
+ 			goto error_unmap;
++		}
+ 
+ 		list_move_tail(&e->list, &tx_list);
+ 		e->skb = i == nr_frags - 1 ? skb : NULL;
+@@ -4145,6 +4196,9 @@
+ 				TX_RING_CPU_IDX_MASK,
+ 				FIELD_PREP(TX_RING_CPU_IDX_MASK, index));
+ 
++	if (!xpon_oam && (dev->flags & AIROHA_PRIV_F_XPON_MANAGED))
++		atomic64_inc(&dev->xpon_dp_stats.tx_qdma_enq);
++
+ 	spin_unlock_bh(&q->lock);
+ 	rcu_read_unlock();
+ 
+@@ -5219,10 +5273,114 @@
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ };
+ 
++static const char airoha_ethtool_stat_strings[][ETH_GSTRING_LEN] = {
++	"hw_rx_ok_pkts",
++	"hw_tx_ok_pkts",
++	"hw_rx_ok_bytes",
++	"hw_tx_ok_bytes",
++	"hw_rx_drops",
++	"hw_tx_drops",
++	"hw_rx_crc_error",
++	"xpon_oam_rx_packets",
++	"xpon_oam_rx_bytes",
++	"xpon_oam_rx_delivered",
++	"xpon_oam_rx_dropped",
++	"xpon_oam_rx_no_handler",
++	"xpon_tx_enter",
++	"xpon_tx_oam",
++	"xpon_tx_cls_hit",
++	"xpon_tx_cls_miss",
++	"xpon_tx_vlan_tagged",
++	"xpon_tx_vlan_untagged",
++	"xpon_tx_vlan_xlate",
++	"xpon_tx_qdma_enq",
++	"xpon_tx_qdma_done",
++	"xpon_tx_qdma_drop",
++	"xpon_tx_drop_stopped",
++	"xpon_tx_drop_soc",
++	"xpon_tx_drop_cow",
++	"xpon_tx_drop_no_desc",
++	"xpon_tx_drop_dma",
++	"xpon_tx_busy",
++	"xpon_tx_last_miss_vlan",
++	"xpon_tx_last_gem",
++	"xpon_tx_last_tcont",
++	"xpon_tx_last_queue",
++};
++
++static int airoha_ethtool_get_sset_count(struct net_device *netdev, int sset)
++{
++	if (sset != ETH_SS_STATS)
++		return -EOPNOTSUPP;
++	return ARRAY_SIZE(airoha_ethtool_stat_strings);
++}
++
++static void airoha_ethtool_get_strings(struct net_device *netdev, u32 sset,
++				       u8 *data)
++{
++	if (sset == ETH_SS_STATS)
++		memcpy(data, airoha_ethtool_stat_strings,
++		       sizeof(airoha_ethtool_stat_strings));
++}
++
++static void airoha_ethtool_get_ethtool_stats(struct net_device *netdev,
++					     struct ethtool_stats *stats,
++					     u64 *data)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	unsigned int start;
++	u64 hw[7];
++	int i = 0;
++
++	airoha_update_hw_stats(dev);
++	do {
++		start = u64_stats_fetch_begin(&dev->stats.syncp);
++		hw[0] = dev->stats.rx_ok_pkts;
++		hw[1] = dev->stats.tx_ok_pkts;
++		hw[2] = dev->stats.rx_ok_bytes;
++		hw[3] = dev->stats.tx_ok_bytes;
++		hw[4] = dev->stats.rx_drops;
++		hw[5] = dev->stats.tx_drops;
++		hw[6] = dev->stats.rx_crc_error;
++	} while (u64_stats_fetch_retry(&dev->stats.syncp, start));
++
++	for (i = 0; i < 7; i++)
++		data[i] = hw[i];
++
++	data[7]  = atomic64_read(&dev->xpon_oam_rx_packets);
++	data[8]  = atomic64_read(&dev->xpon_oam_rx_bytes);
++	data[9]  = atomic64_read(&dev->xpon_oam_rx_delivered);
++	data[10] = atomic64_read(&dev->xpon_oam_rx_dropped);
++	data[11] = atomic64_read(&dev->xpon_oam_rx_no_handler);
++	data[12] = atomic64_read(&dev->xpon_dp_stats.tx_enter);
++	data[13] = atomic64_read(&dev->xpon_dp_stats.tx_oam);
++	data[14] = atomic64_read(&dev->xpon_dp_stats.tx_cls_hit);
++	data[15] = atomic64_read(&dev->xpon_dp_stats.tx_cls_miss);
++	data[16] = atomic64_read(&dev->xpon_dp_stats.tx_vlan_tagged);
++	data[17] = atomic64_read(&dev->xpon_dp_stats.tx_vlan_untagged);
++	data[18] = atomic64_read(&dev->xpon_dp_stats.tx_vlan_xlate);
++	data[19] = atomic64_read(&dev->xpon_dp_stats.tx_qdma_enq);
++	data[20] = atomic64_read(&dev->xpon_dp_stats.tx_qdma_done);
++	data[21] = atomic64_read(&dev->xpon_dp_stats.tx_qdma_drop);
++	data[22] = atomic64_read(&dev->xpon_dp_stats.tx_drop_stopped);
++	data[23] = atomic64_read(&dev->xpon_dp_stats.tx_drop_soc);
++	data[24] = atomic64_read(&dev->xpon_dp_stats.tx_drop_cow);
++	data[25] = atomic64_read(&dev->xpon_dp_stats.tx_drop_no_desc);
++	data[26] = atomic64_read(&dev->xpon_dp_stats.tx_drop_dma);
++	data[27] = atomic64_read(&dev->xpon_dp_stats.tx_busy);
++	data[28] = atomic64_read(&dev->xpon_dp_stats.tx_last_miss_vlan);
++	data[29] = atomic64_read(&dev->xpon_dp_stats.tx_last_gem);
++	data[30] = atomic64_read(&dev->xpon_dp_stats.tx_last_tcont);
++	data[31] = atomic64_read(&dev->xpon_dp_stats.tx_last_queue);
++}
++
+ static const struct ethtool_ops airoha_ethtool_ops = {
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
+ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
++	.get_sset_count		= airoha_ethtool_get_sset_count,
++	.get_strings		= airoha_ethtool_get_strings,
++	.get_ethtool_stats	= airoha_ethtool_get_ethtool_stats,
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
+ 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
+ 	.get_link		= ethtool_op_get_link,
+@@ -5521,7 +5679,16 @@
+ 	spin_lock_init(&dev->xpon_service_lock);
+ 	if (of_property_read_bool(np, "airoha,xpon-managed")) {
+ 		dev->flags |= AIROHA_PRIV_F_XPON_MANAGED;
+-		netdev->features |= NETIF_F_GRO_HW;
++		/*
++		 * On EN7523 QDMA1, enabling HW GRO (LRO) by default conflicts
++		 * with xPON control-plane QDMA sharing on airoha_dev_open()
++		 * (-EBUSY). Leave HW GRO disabled by default on EN7523 xPON
++		 * GDM2 while keeping standard software GRO intact.
++		 */
++		if (airoha_is(eth, en7523))
++			netdev->features &= ~NETIF_F_GRO_HW;
++		else
++			netdev->features |= NETIF_F_GRO_HW;
+ 
+ 		/* The EN7523 vendor SDK handles checksum, scatter-gather and
+ 		 * TSO through a private descriptor-chain engine.  Advertising
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -2256,6 +2256,14 @@
+ 	__set_bit(service->gem_port_id, priv->service_gems);
+ 	mutex_unlock(&priv->link_state_lock);
+ 	gpon_refresh_netdev_link(priv, false);
++	if (!service->pcp_valid || service->pcp == 0)
++		dev_info(priv->dev,
++			 "OMCI service installed: cookie=%#x GEM=%u T-CONT=%#x ch=%u q=%u VLAN=%s%u PCP=%s%u def=%u\n",
++			 service->cookie, service->gem_port_id,
++			 service->tcont_entity_id, cfg.tcont, service->queue,
++			 service->vlan_valid ? "" : "any/", service->vlan_id,
++			 service->pcp_valid ? "" : "any/", service->pcp,
++			 service->default_service);
+ 	dev_dbg(priv->dev,
+ 		"OMCI service %#x: UNI %#x GEM %u T-CONT %#x channel %u queue %u VLAN %s%u PCP %s%u ANI %s%#x\n",
+ 		service->cookie, service->uni_entity_id, service->gem_port_id,
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -502,10 +502,20 @@
+ 	if (mask & OMCI_EXT_VLAN_TABLE_MASK) {
+ 		const u8 *value = omci_ext_vlan_consume(&data, &len,
+ 						 OMCI_EXT_VLAN_RULE_LEN);
++		struct omci_extended_vlan_rule parsed;
+ 		int ret;
+ 
+ 		if (!value)
+ 			return -EINVAL;
++		omci_ext_vlan_parse_rule(&parsed, value);
++		pr_info("OMCI Class 171 entity=%#06x rule: f_out(p=%u vid=%u) f_in(p=%u vid=%u eth=%u) rm=%u t_out(p=%u vid=%u) t_in(p=%u vid=%u) del=%u\n",
++			object->entity_id,
++			parsed.filter_outer_pbit, parsed.filter_outer_vid,
++			parsed.filter_inner_pbit, parsed.filter_inner_vid,
++			parsed.filter_ethertype, parsed.tags_to_remove,
++			parsed.treat_outer_pbit, parsed.treat_outer_vid,
++			parsed.treat_inner_pbit, parsed.treat_inner_vid,
++			parsed.delete);
+ 		ret = omci_ext_vlan_update_rule(vlan, value);
+ 		if (ret)
+ 			return ret;
+@@ -1111,230 +1121,12 @@
+ 	}
+ 
+ 	/*
+-	 * In Nokia GPON HGU / VEIP mode, the OLT assigns Alloc-ID 256 and 257
+-	 * along with GEM ports 256 and 257 via PLOAM without OMCI Create messages.
+-	 * Seed the standard VEIP datapath bridge for both GEM 256 and GEM 257.
++	 * Do not pre-seed synthetic T-CONT/GEM/VLAN/bridge instances (256/257,
++	 * VLAN 100/660) in HGU mode: on real Nokia ISAM OLTs that provision
++	 * GEM 257 via OMCI Create, pre-seeded entries collide with
++	 * OMCI_RESULT_INSTANCE_EXISTS (7) and cause the OLT to deactivate the
++	 * ONU. Keep only the Nokia vendor-specific MEs seeded above.
+ 	 */
+-	if (agent->config.onu_type == 2) {
+-		/* T-CONT 0x8000 -> Alloc-ID 256 */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(256, data);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_TCONT, 0x8000,
+-				BIT(15), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/* GEM Port Network CTP 256 -> port 256, T-CONT 0x8000, bidir(3) */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(256, data);
+-		put_unaligned_be16(0x8000, data + 2);
+-		data[4] = 3;
+-		put_unaligned_be16(0x8000, data + 5);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_GEM_PORT_CTP, 256,
+-				GENMASK(15, 6), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/*
+-		 * GEM IWTP 256 -> GEM CTP 256. Interworking option 5 is
+-		 * "802.1p mapper", so the service profile pointer at offset 3
+-		 * has to name a real class 130 instance; leaving it zero
+-		 * advertises mapper interworking with no mapper behind it.
+-		 */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(256, data);
+-		data[2] = 5;
+-		put_unaligned_be16(OMCI_NOKIA_MAPPER_MGMT, data + 3);
+-		put_unaligned_be16(0x0a01, data + 5);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_GEM_IWTP, 256,
+-				GENMASK(15, 8), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/* T-CONT 0x8001 -> Alloc-ID 257 */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(257, data);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_TCONT, 0x8001,
+-				BIT(15), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/* GEM Port Network CTP 257 -> port 257, T-CONT 0x8001, bidir(3) */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(257, data);
+-		put_unaligned_be16(0x8001, data + 2);
+-		data[4] = 3;
+-		put_unaligned_be16(0x8001, data + 5);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_GEM_PORT_CTP, 257,
+-				GENMASK(15, 6), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/* GEM IWTP 257 -> GEM CTP 257, via 802.1p mapper 2. */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(257, data);
+-		data[2] = 5;
+-		put_unaligned_be16(OMCI_NOKIA_MAPPER_HSI, data + 3);
+-		put_unaligned_be16(0x0a01, data + 5);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_GEM_IWTP, 257,
+-				GENMASK(15, 8), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/*
+-		 * 802.1p mappers, one per GEM interworking TP. A reference ONU
+-		 * carrying service on this OLT points every P-bit at the same
+-		 * interworking TP, so do the same rather than invent a
+-		 * priority split the OLT never asked for.
+-		 *
+-		 * Layout (G.988 9.3.10): TP pointer at 0, then the eight P-bit
+-		 * interworking TP pointers, unmarked frame option at 18, DSCP
+-		 * map at 19, default P-bit marking at 43, TP type at 44.
+-		 */
+-		for (i = 0; i < 2; i++) {
+-			u16 mapper = i ? OMCI_NOKIA_MAPPER_HSI :
+-					 OMCI_NOKIA_MAPPER_MGMT;
+-			u16 iwtp = i ? 257 : 256;
+-			unsigned int pbit;
+-
+-			memset(data, 0, sizeof(data));
+-			put_unaligned_be16(0xffff, data);
+-			for (pbit = 0; pbit < 8; pbit++)
+-				put_unaligned_be16(iwtp, data + 2 + pbit * 2);
+-			ret = omci_mib_add_default_profile_mask(agent, profile,
+-					OMCI_CLASS_8021P_MAPPER, mapper,
+-					GENMASK(15, 3), data, sizeof(data));
+-			if (ret)
+-				return ret;
+-		}
+-
+-		/* MAC Bridge Service Profile 1 */
+-		memset(data, 0, sizeof(data));
+-		data[0] = 1;
+-		data[1] = 1;
+-		data[2] = 1;
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_MAC_BRIDGE_SERVICE_PROFILE, 1,
+-				GENMASK(15, 6), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/* MAC Bridge Port Config 1 -> VEIP (TP type 11, slot 6) */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(1, data);
+-		data[2] = 1;
+-		data[3] = 11;
+-		put_unaligned_be16(OMCI_UNI_ENTITY_ID(6, 1), data + 4);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_MAC_BRIDGE_PORT_CONFIG_DATA, 1,
+-				GENMASK(15, 12), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/*
+-		 * MAC Bridge Port 2 -> 802.1p mapper 2 (Internet / HSI).
+-		 * TP type 3 is "802.1p mapper"; binding the port straight to
+-		 * the GEM interworking TP with type 5 skips the mapper layer a
+-		 * working reference ONU on this OLT uses.
+-		 */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(1, data);
+-		data[2] = 2;
+-		data[3] = 3;
+-		put_unaligned_be16(OMCI_NOKIA_MAPPER_HSI, data + 4);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_MAC_BRIDGE_PORT_CONFIG_DATA, 2,
+-				GENMASK(15, 12), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/* MAC Bridge Port 3 -> 802.1p mapper 1 (management / VoIP). */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(1, data);
+-		data[2] = 3;
+-		data[3] = 3;
+-		put_unaligned_be16(OMCI_NOKIA_MAPPER_MGMT, data + 4);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_MAC_BRIDGE_PORT_CONFIG_DATA, 3,
+-				GENMASK(15, 12), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/*
+-		 * Class 84 (VLAN tagging filter data), one per mapper: VID 100
+-		 * for high speed internet and VID 660 for management and VoIP.
+-		 * data[24] is the forward operation, data[25] the number of
+-		 * valid entries in the filter list.
+-		 */
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(100, data);
+-		data[24] = 0x10;
+-		data[25] = 1;
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_VLAN_TAGGING_FILTER_DATA,
+-				OMCI_NOKIA_MAPPER_HSI,
+-				GENMASK(15, 13), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		memset(data, 0, sizeof(data));
+-		put_unaligned_be16(660, data);
+-		data[24] = 0x10;
+-		data[25] = 1;
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_VLAN_TAGGING_FILTER_DATA,
+-				OMCI_NOKIA_MAPPER_MGMT,
+-				GENMASK(15, 13), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/*
+-		 * Class 171 (extended VLAN tagging operation configuration
+-		 * data) on both VEIP instances, association type 10 (VEIP).
+-		 * G.988 9.3.13 layout: association type at 0, table size at 1,
+-		 * input and output TPID at 3 and 5, downstream mode at 7 and
+-		 * the associated ME pointer at 24.
+-		 */
+-		memset(data, 0, sizeof(data));
+-		data[0] = 10;
+-		put_unaligned_be16(OMCI_EXT_VLAN_MAX_RULES, data + 1);
+-		put_unaligned_be16(ETH_P_8021Q, data + 3);
+-		put_unaligned_be16(ETH_P_8021Q, data + 5);
+-		data[7] = 0;
+-		put_unaligned_be16(OMCI_UNI_ENTITY_ID(6, 1), data + 24);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_EXTENDED_VLAN,
+-				OMCI_UNI_ENTITY_ID(6, 1),
+-				GENMASK(15, 10), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		put_unaligned_be16(OMCI_UNI_ENTITY_ID(OMCI_VEIP_SLOT, 1),
+-				   data + 24);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_EXTENDED_VLAN,
+-				OMCI_UNI_ENTITY_ID(OMCI_VEIP_SLOT, 1),
+-				GENMASK(15, 10), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-
+-		/* Class 131 (OLT-G): pre-seed the Nokia/ALCL OLT identity. */
+-		memset(data, 0, sizeof(data));
+-		memcpy(data, "ALCL", 4);
+-		memcpy(data + 4, "ISAM                ", 20);
+-		ret = omci_mib_add_default_profile_mask(agent, profile,
+-				OMCI_CLASS_OLT_G, 0,
+-				GENMASK(15, 14), data, sizeof(data));
+-		if (ret)
+-			return ret;
+-	}
+-
+ 	return 0;
+ }
+ 
+@@ -2974,9 +2766,16 @@
+ 		service.vlan_id = filter->vid;
+ 		service.vlan_valid =
+ 			omci_agent_service_vlan_valid(filter->vid);
+-		service.pcp = filter->pbit;
+-		service.pcp_valid = true;
+-		service.queue = filter->pbit;
++		/*
++		 * Preserve 802.1p mapper PCP (0..7) when present; for VID-only
++		 * Class 84 filters (pbit == 0 without mapper PCP), leave
++		 * pcp_valid unset so frames with any PCP on that VID match.
++		 */
++		if (!mapper_pcp_valid && filter->pbit) {
++			service.pcp = filter->pbit;
++			service.pcp_valid = true;
++			service.queue = filter->pbit;
++		}
+ 	}
+ 	if (ext_rule) {
+ 		struct omci_extended_vlan_rule rule = *ext_rule;

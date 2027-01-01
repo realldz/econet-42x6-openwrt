@@ -1,0 +1,74 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: xpon: start a session with an empty PLOAM FIFO
+
+A restart takes about half a second with the MAC interrupt masked. Messages that
+arrive meanwhile stay in the FIFO, then their interrupt status is cleared and the
+interrupt unmasked. If the FIFO is full by then, nothing more comes in, no
+interrupt is raised and the ONU stays in O2 for good, also after the driver was
+loaded again. If the FIFO kept only a part of the last message, every later one
+is read shifted by a word, with the same result.
+
+Seen in two versions of an emulator with a FIFO of 64 words. What the hardware
+does when it is full, and if the reset of the MAC empties it, is not known. The old
+messages belong to the last session in any case.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1270,6 +1270,36 @@
+ 	return gpon_read(priv, GPON_PLOAMd_RDATA);
+ }
+ 
++/*
++ * Empty the FIFO before a session. What is in it is left from the last one, and
++ * its interrupt status is gone: a full FIFO would never raise another. A part
++ * of a message would even shift all later ones, which are read as three words
++ * each. The OLT repeats what matters for the activation. Only for use with the
++ * MAC interrupt masked and after its status was cleared, so that a message that
++ * comes in meanwhile is not lost.
++ */
++static void gpon_ploam_flush_fifo(struct xpon_priv *priv)
++{
++	unsigned int words = 0;
++	int budget = 1024;
++
++	do {
++		while (budget && (gpon_read(priv, GPON_PLOAMd_FIFO_STS) &
++				  PLOAMd_FIFO_USED_MASK)) {
++			gpon_ploam_read_word(priv);
++			words++;
++			budget--;
++		}
++		/* the rest of a message on its way in? */
++		udelay(5);
++	} while (budget && (gpon_read(priv, GPON_PLOAMd_FIFO_STS) &
++			    PLOAMd_FIFO_USED_MASK));
++
++	if (words)
++		dev_info(priv->dev, "GPON PLOAM FIFO: %u old words dropped%s\n",
++			 words, budget ? "" : ", still not empty");
++}
++
+ static inline void gpon_ploam_write_word(struct xpon_priv *priv, u32 val)
+ {
+ 	/* Keep the same register/protocol ordering for upstream messages. */
+@@ -2783,8 +2813,8 @@
+ 			gpon_read(priv, GPON_ACTIVATION_ST));
+ 
+ 	/*
+-	 * Enter O2 before unmasking the MAC interrupt source. Any PLOAM queued
+-	 * in hardware is then processed against a fully initialized FSM.
++	 * Enter O2 before unmasking the MAC interrupt source. The first PLOAM
++	 * is then processed against a fully initialized FSM.
+ 	 */
+ 	atomic_set(&priv->pending_irqs, 0);
+ 	gpon_ploam_rx_queue_reset(priv);
+@@ -2813,6 +2843,7 @@
+ 
+ 	/* Vendor gpon_INT_init() clears W1C status before unmasking the MAC. */
+ 	gpon_write(priv, GPON_INT_STATUS, ~0U);
++	gpon_ploam_flush_fifo(priv);
+ 	gpon_write(priv, GPON_INT_ENABLE, irq_mask);
+ 
+ 	dev_dbg(priv->dev,

@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:22:23 +0700
+Subject: [PATCH] net: airoha: gpon: take the stored emergency stop when the
+ module loads
+
+The activation begins with the probe, so user space could never write the
+stored state in time: gpon_emergency_stop always answered -EBUSY. Make it a
+module parameter that also follows the OLT, and the sysfs file read-only.
+
+xpon_stop_before_ploam served to look for a bus stall in a path that has
+been working since. gpon_listen_only takes its place: the receiver works,
+the transmitter stays off whatever the OLT says, and gpon_ploam_rx shows
+which messages arrive. That is all the first fibre on a new board needs, and
+it is the default: sending takes an explicit gpon_listen_only=0.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 83 +++++++++++------------
+ drivers/net/ethernet/airoha/airoha_xpon.h |  1 +
+ 2 files changed, 40 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 5257e27..d047bda 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -51,19 +51,6 @@
+ #include "airoha_regs.h"
+ #include "airoha_ploam.h"
+ 
+-/*
+- * On EN7523 the OMCI branch that runs once the PON reaches O2
+- * stalls the bus with no timeout, so keep the MAC out of O2 until that
+- * path is fixed. Default 1 (SAFE): every boot completes normally, even
+- * after a hung experiment needed a power cycle. Flip it at runtime with
+- *   echo 0 > /sys/module/airoha_xpon/parameters/xpon_stop_before_ploam
+- *   rmmod airoha_xpon && modprobe airoha_xpon
+- */
+-static bool xpon_stop_before_ploam = false;
+-module_param(xpon_stop_before_ploam, bool, 0644);
+-MODULE_PARM_DESC(xpon_stop_before_ploam,
+-		 "stop GPON bring-up before ploam_start (default 0; set 1 for safe bring-up)");
+-
+ /*
+  * The vendor firmware of the EN7523 boards uses a guard time of 20 bits for
+  * every OLT and puts the preamble lengths into other bits of G_PLOu_PRMBL_TYPE1_2
+@@ -75,6 +62,20 @@ module_param(gpon_vendor_overhead, bool, 0644);
+ MODULE_PARM_DESC(gpon_vendor_overhead,
+ 		 "program guard time and preamble lengths like the vendor firmware (default 0)");
+ 
++/*
++ * An ONU that the OLT disabled has to stay dark after a restart too. The
++ * activation begins with the probe, so the stored state must come with it.
++ */
++static bool gpon_emergency_stop;
++module_param(gpon_emergency_stop, bool, 0400);
++MODULE_PARM_DESC(gpon_emergency_stop,
++		 "the OLT had disabled this ONU before the restart: stay in O7 until it allows the ONU again (default 0)");
++
++static bool gpon_listen_only = true;
++module_param(gpon_listen_only, bool, 0400);
++MODULE_PARM_DESC(gpon_listen_only,
++		 "receive from the OLT with the transmitter off, whatever the OLT says (default 1; 0 may switch the laser on)");
++
+ static bool xpon_allow_uncalibrated = false;
+ module_param(xpon_allow_uncalibrated, bool, 0644);
+ MODULE_PARM_DESC(xpon_allow_uncalibrated,
+@@ -1595,6 +1596,9 @@ static void gpon_process_ploam_queue(struct xpon_priv *priv)
+ 		dev_dbg(priv->dev,
+ 			"PLOAM RX: onu=%u type=%#04x words=%08x/%08x/%08x\n",
+ 			onu, type, msg.value[0], msg.value[1], msg.value[2]);
++		if (type < 32)
++			WRITE_ONCE(priv->ploam_rx_types,
++				   priv->ploam_rx_types | BIT(type));
+ 		ploam_handle_downstream(priv->ploam, &msg);
+ 	}
+ }
+@@ -1981,34 +1985,25 @@ static ssize_t gpon_emergency_stop_show(struct device *dev,
+ 
+ 	return sysfs_emit(buf, "%u\n", ploam_get_emergency(priv->ploam));
+ }
++static DEVICE_ATTR_RO(gpon_emergency_stop);
+ 
+-/*
+- * An ONU that the OLT disabled has to stay dark after a reboot too. User space
+- * keeps the state and writes it here before the interface goes up. Once a
+- * session runs, only the OLT may stop or release it.
+- */
+-static ssize_t gpon_emergency_stop_store(struct device *dev,
+-					 struct device_attribute *attr,
+-					 const char *buf, size_t count)
++/* Bit n of types: a message of type n came since the driver started. */
++static ssize_t gpon_ploam_rx_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
+ {
+ 	struct xpon_priv *priv = dev_get_drvdata(dev);
+-	bool on;
+-	int ret;
+-
+-	ret = kstrtobool(buf, &on);
+-	if (ret)
+-		return ret;
+-	if (READ_ONCE(priv->started))
+-		return -EBUSY;
+ 
+-	ploam_set_emergency(priv->ploam, on);
+-	return count;
++	return sysfs_emit(buf, "messages=%u dropped=%u types=%#x\n",
++			  READ_ONCE(priv->ploam_rx_messages),
++			  READ_ONCE(priv->ploam_rx_drops),
++			  READ_ONCE(priv->ploam_rx_types));
+ }
+-static DEVICE_ATTR_RW(gpon_emergency_stop);
++static DEVICE_ATTR_RO(gpon_ploam_rx);
+ 
+ static struct attribute *gpon_attrs[] = {
+ 	&dev_attr_gpon_bip.attr,
+ 	&dev_attr_gpon_emergency_stop.attr,
++	&dev_attr_gpon_ploam_rx.attr,
+ 	NULL
+ };
+ 
+@@ -2024,6 +2019,8 @@ static void gpon_cb_emergency_changed(void *hw_priv, bool on)
+ 	struct xpon_priv *priv = hw_priv;
+ 
+ 	dev_warn(priv->dev, "GPON emergency stop %s\n", on ? "set" : "lifted");
++	/* for the next probe */
++	gpon_emergency_stop = on;
+ 	kobject_uevent_env(&priv->dev->kobj, KOBJ_CHANGE, env);
+ }
+ 
+@@ -2935,14 +2932,20 @@ static int gpon_enable(struct xpon_priv *priv)
+ 		bool sn_ok = false, cal_ok = false;
+ 		bool tx_allowed = gpon_check_tx_prereqs(priv, &sn_ok, &cal_ok);
+ 
++		tx_allowed &= !gpon_listen_only;
+ 		WRITE_ONCE(priv->gpon_fail_closed, !tx_allowed);
+ 		if (!tx_allowed) {
+ 			ret = airoha_xpon_tx_enable(priv, false);
+ 			if (ret)
+ 				goto err_stop_phy;
+-			dev_warn(priv->dev,
+-				 "GPON fail-closed in O7 (TX dark): serial_ok=%u bob_cal_ok=%u rogue=%u (provision real GPON SN and valid BoB calibration to enable TX)\n",
+-				 sn_ok, cal_ok, READ_ONCE(priv->phy_rogue));
++			if (gpon_listen_only)
++				dev_info(priv->dev,
++					 "GPON listens only: O7, transmitter off\n");
++			else
++				dev_warn(priv->dev,
++					 "GPON fail-closed in O7 (TX dark): serial_ok=%u bob_cal_ok=%u rogue=%u (provision real GPON SN and valid BoB calibration to enable TX)\n",
++					 sn_ok, cal_ok,
++					 READ_ONCE(priv->phy_rogue));
+ 		} else if (priv->match_data->gpon_rearm_tx_on_overhead) {
+ 			ret = airoha_xpon_tx_enable(priv, false);
+ 			if (ret)
+@@ -3029,15 +3032,6 @@ static int gpon_enable(struct xpon_priv *priv)
+ 	gpon_ploam_rx_queue_reset(priv);
+ 	WRITE_ONCE(priv->mac_enabled, true);
+ 
+-	/*
+-	 * Keep the FSM out of O2. The OMCI path that runs afterwards
+-	 * is the suspected bus-stall site; see the module parameter above.
+-	 */
+-	if (xpon_stop_before_ploam) {
+-		dev_info(priv->dev,
+-			 "stopping before ploam_start (xpon_stop_before_ploam=1)\n");
+-		return 0;
+-	}
+ 	/*
+ 	 * Strict fail-closed gate: if serial or BoB calibration is missing,
+ 	 * hold the FSM in O7 with upstream TX dark indefinitely (no 60 s escape)
+@@ -4884,6 +4878,7 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 		ret = -ENOMEM;
+ 		goto err_destroy_fsm_wq;
+ 	}
++	ploam_set_emergency(priv->ploam, gpon_emergency_stop);
+ 
+ 	return 0;
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index 4db6d4d..51e686c 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -489,6 +489,7 @@ struct xpon_priv {
+ 	u16			ploam_rx_tail;
+ 	u32			ploam_rx_drops;
+ 	u32			ploam_rx_messages;
++	u32			ploam_rx_types;
+ 	u32			assign_onu_fastpath;
+ 	/* Cumulative O3/O4 & FIFO diagnostic counters (read-only telemetry). */
+ 	atomic_t		diag_assign_seen;

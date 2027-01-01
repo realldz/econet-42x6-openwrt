@@ -1,0 +1,115 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net/xpon/omci: prevent shared VEIP Class 171 rules from leaking VLANs across GEM ports
+
+On multi-service HGU bridges (such as Nokia ISAM with a single VEIP
+0x0a01 and three WAN bridge ports 0xe102/0xe103/0xe104), a single
+VEIP-associated Class 171 (Extended VLAN) carries translation rules for
+all services (e.g. 11->226, 4000->4006, 13->2515), while each WAN
+bridge port's Class 84 (VLAN Tagging Filter Data) defines the exact
+PON-side VLAN(s) belonging to that GEM port.
+
+Previously omci_agent_stage_path_locked() staged both Class 84 and
+Class 171 in the same pass, causing Class 171's VLAN 226 rule to be
+installed onto GEM 271 (VLAN 4006) and GEM 320 (VLAN 2515) ahead of
+GEM 257 (VLAN 226), misrouting eth1.226 PPPoE traffic to GEM 271.
+
+Split omci_agent_stage_path_locked() into two passes:
+- Pass 1: stage per-port Class 84 filter rules when present.
+- Pass 2: fall back to Class 171 only when no Class 84 filter is
+  associated with that bridge path.
+
+No hardcoded GEMs, no service filtering bypass, and zero changes to
+R10 optical/rogue safety, AES, BIP/BER, PLOAM TX lock, or calibration.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -2885,39 +2885,68 @@
+ 	struct omci_mib_object *object;
+ 	unsigned long index;
+ 	u16 selector = pcp_valid ? 0x100 | pcp : 0;
++	bool has_vlan_filter = false;
+ 	bool installed = false;
+ 	int ret;
+ 
++	/*
++	 * Pass 1: Stage per-port Class 84 (VLAN Tagging Filter Data) rules.
++	 * On multi-service HGU bridges, a single VEIP-attached Class 171
++	 * (Extended VLAN) carries translation rules for all services, while
++	 * each WAN bridge port's Class 84 defines the exact PON-side VLAN(s)
++	 * belonging to that GEM port. Preferring Class 84 when present
++	 * prevents shared Class 171 rules from leaking one service's VLAN
++	 * onto another GEM port.
++	 */
+ 	xa_for_each(&agent->mib, index, object) {
+ 		unsigned int i;
+ 
+ 		if (!omci_mib_object_active(agent, object) ||
++		    object->class_id != OMCI_CLASS_VLAN_TAGGING_FILTER_DATA ||
++		    !object->vlan_filter.valid ||
+ 		    !omci_agent_vlan_associated(object, lan_port->entity_id,
+ 						 uni_entity, bridge_port_entity,
+ 						 service_entity))
+ 			continue;
+-		if (object->class_id == OMCI_CLASS_VLAN_TAGGING_FILTER_DATA &&
+-		    object->vlan_filter.valid) {
+-			for (i = 0; i < object->vlan_filter.num_entries; i++) {
+-				ret = omci_agent_stage_service_rule_locked(
+-					odev, services, lan_port->entity_id,
+-					uni_entity, gem_iwtp_entity, pcp, pcp_valid,
+-					&object->vlan_filter.entries[i], NULL,
+-					selector + i + 1, default_installed,
+-					multicast, ani_entity_id, ani_valid);
+-				if (ret == -EOPNOTSUPP)
+-					continue;
+-				if (ret)
+-					return ret;
+-				installed = true;
+-			}
+-		} else if (object->class_id == OMCI_CLASS_EXTENDED_VLAN &&
+-			   object->extended_vlan.valid) {
++		has_vlan_filter = true;
++		for (i = 0; i < object->vlan_filter.num_entries; i++) {
++			ret = omci_agent_stage_service_rule_locked(
++				odev, services, lan_port->entity_id,
++				uni_entity, gem_iwtp_entity, pcp, pcp_valid,
++				&object->vlan_filter.entries[i], NULL,
++				selector + i + 1, default_installed,
++				multicast, ani_entity_id, ani_valid);
++			if (ret == -EOPNOTSUPP)
++				continue;
++			if (ret)
++				return ret;
++			installed = true;
++		}
++	}
++
++	/*
++	 * Pass 2: Fall back to Class 171 (Extended VLAN) only when no Class 84
++	 * filter is associated with this bridge path.
++	 */
++	if (!has_vlan_filter) {
++		xa_for_each(&agent->mib, index, object) {
++			unsigned int i;
++
++			if (!omci_mib_object_active(agent, object) ||
++			    object->class_id != OMCI_CLASS_EXTENDED_VLAN ||
++			    !object->extended_vlan.valid ||
++			    !omci_agent_vlan_associated(object,
++							lan_port->entity_id,
++							uni_entity,
++							bridge_port_entity,
++							service_entity))
++				continue;
+ 			for (i = 0; i < object->extended_vlan.rule_count; i++) {
+ 				ret = omci_agent_stage_service_rule_locked(
+ 					odev, services, lan_port->entity_id,
+-					uni_entity, gem_iwtp_entity, pcp, pcp_valid,
+-					NULL, &object->extended_vlan.rules[i],
++					uni_entity, gem_iwtp_entity, pcp,
++					pcp_valid, NULL,
++					&object->extended_vlan.rules[i],
+ 					selector + i + 0x20, default_installed,
+ 					multicast, ani_entity_id, ani_valid);
+ 				if (ret == -EOPNOTSUPP)

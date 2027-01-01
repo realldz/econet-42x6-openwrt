@@ -118,6 +118,13 @@ jobs:
           # it against 13 planted ones, on a copy of the real DTS and real patch.
           PYTHON=python3 tools/test_check_dts_mac.sh
 
+      - name: The GPON service decides correctly when to load the driver
+        run: |
+          set -e
+          # /etc/init.d/gpon is what keeps the laser dark by default and after an
+          # emergency stop of the OLT.  This runs it against a made-up root directory.
+          python3 tools/test_gpon_service.py
+
       - name: ShellCheck
         run: |
           sudo apt-get update -qq

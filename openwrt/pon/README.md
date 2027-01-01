@@ -8,25 +8,29 @@ shortcut: it targets kernel 4.4.115, so its ABI does not match 6.18.
 
 **Route A in one paragraph:** the xPON stack is ported into OpenWrt as a
 normal kernel patch series that OpenWrt applies by itself during the build.
-`940-01`..`940-06` port the Ethernet/PCS glue and stay in the default series;
-the sixteen patches that need the community xPON sources -- the `930-53`..`930-60`
-hooks and the `950-01`..`950-08` EN7523 bring-up guards -- live in
-`patches-6.18/` here and are applied only with `--with-pon`, as are the symbol
-selection and the kmod packages in `openwrt/pon/buildroot-patches/0006-0007`.
-The board device tree describes the hardware (`en7523-vgp42x6v1.dts` +
-`en7523-vgp42x6v1-pon.dtsi`). There is no separate
-clone to fetch and no hand-applied hook step anymore. What still does not
-work is the link itself: the driver probes on hardware but GPON stays
-pre-O5 (downstream unresolved) -- see [docs/pon-port.md](../../docs/pon-port.md).
+`940-01`..`940-06` port the Ethernet/PCS glue and stay in the default series.
+Everything else needs `--with-pon`: the driver sources in `files/`, the hooks
+`930-53`..`930-60`, the EN7523 series `950-*`, the vGP-42X6V1 series
+`970-*`, the symbol selection and kmod packages in `buildroot-patches/`, and the
+service in `base-files/`. The board device tree describes the hardware
+(`en7523-vgp42x6v1.dts` + `en7523-vgp42x6v1-pon.dtsi`).
+
+**State:** tested in simulation and against the vendor firmware. A real
+vGP-42X6V1 receives the OLT with it, laser off; nothing has been sent yet. The first use is described in
+[docs/gpon-bringup.md](../../docs/gpon-bringup.md), the port itself in
+[docs/pon-port.md](../../docs/pon-port.md).
 
 ## 1. Where everything lives
 
 | Piece | Location | Applied/selected by |
 |---|---|---|
-| xPON Kconfig/Makefile hooks (`net/`, `drivers/net/`, `drivers/net/ethernet/airoha/`, `drivers/phy/airoha/`) | `patches-6.18/930-53`..`930-59` | `--with-pon` (two of them source `Kconfig` files only the community sources carry) |
-| `MODULE_LICENSE` for `net/xpon/oam` | `patches-6.18/930-60` | `--with-pon` (needs the community sources) |
+| xPON Kconfig/Makefile hooks (`net/`, `drivers/net/`, `drivers/net/ethernet/airoha/`, `drivers/phy/airoha/`) | `patches-6.18/930-53`..`930-59` | `--with-pon` (two of them source `Kconfig` files that come from `files/`) |
+| `MODULE_LICENSE` for `net/xpon/oam` | `patches-6.18/930-60` | `--with-pon` |
+| xPON MAC/PHY, OMCI and optical driver sources | `files/` ([README](files/README.md) names the commit) | `apply-pon.sh --with-pon` |
 | Ethernet/PCS port (`airoha_eth` hooks, NPU shim, PCS API, `airoha_wed.h` forward decl.) | `.../patches-6.18/940-01`..`940-06` + `overlay/drivers/net/ethernet/airoha/airoha_wed.h` (via `apply-pon.sh`) | OpenWrt + `scripts/apply-overlay.sh` |
-| EN7523 bring-up guards (SCU clock-domain reset, undecoded-register guards, stop-before-PLOAM, disable-path breadcrumbs, LOS-from-ready) | `patches-6.18/950-01`..`950-08` | `--with-pon` (needs the community sources) |
+| EN7523 bring-up and fixes, shared with the VNPT GW040-NS port, without its NPU and WED part (`950-43`, `47`, `52`, `53`) | `patches-6.18/950-*`, `963` | `--with-pon` |
+| What the vGP-42X6V1 needs on top, standard conformance and fixes | `patches-6.18/970-*` | `--with-pon` |
+| `/etc/init.d/gpon`, `gpon-report`, `gpon-test`, emergency-stop hook | `base-files/` | `apply-pon.sh --with-pon` |
 | pinctrl + reset-pulse prerequisites | `.../patches-6.18/202-29`, `202-30` | OpenWrt, during the build |
 | Symbol selection + kmod packages | `buildroot-patches/0007-target-airoha-enable-xpon.patch` (and `0006` for the optical frontend) | `scripts/apply-overlay.sh --with-pon` |
 | Board device tree (GDM2, `xpon`, `xpon_phy`, `pon_pcs`, `scu_reg`, `bob` + `gpon_serial` cell) | `../overlay/target/linux/airoha/dts/en7523-vgp42x6v1{,-pon}.dtsi` | `scripts/apply-overlay.sh` |
@@ -42,42 +46,27 @@ minutes of toolchain work. An M2 image is defined by having no optical and no xP
 code at all, so they now live in `buildroot-patches/` and `--with-pon` is what applies
 them. See [docs/ci.md](../../docs/ci.md), trap 10.
 
-`apply-pon.sh` today stages exactly one file -- the `airoha_wed.h` stub that
-cannot live in `patches-6.18` (it is a *new* file, and the route-A baseline
-of `airoha_eth.c` includes it while this kernel has no `mtk_wed_private.h`).
-Run it through `scripts/apply-overlay.sh`; it needs no arguments beyond the
-OpenWrt tree.
+Without `--with-pon`, `apply-pon.sh` stages one file: the `airoha_wed.h` stub that
+`airoha_eth.c` includes and that this kernel does not have. Run it through
+`scripts/apply-overlay.sh`.
 
-### Why the sixteen patches need `--with-pon`
+### The `970` series
 
-`930-60` and `950-01`..`950-08` modify files that **this repository does not
-carry**: `net/xpon/**`, `airoha_xpon.[ch]`, `phy-airoha-xpon.c` and
-`airoha_gpon_omci.c`. Those come from the community `airoha_en7523_all` branch and
-were present in the author's local tree, not in the public one. Applied to a clean
-tree they do not fail usefully either:
+One change per patch; the commit messages say why. Origin, scope and test state of every patch:
+[docs/research/PATCHES.md](../../docs/research/PATCHES.md). In short:
 
-```
-can't find file to patch at input line 4
-No file to patch.  Skipping patch.
-1 out of 1 hunk ignored
-Patch failed!  Please fix .../950-01-...patch!
-```
+| Patches | What |
+|---|---|
+| `01`..`03`, `27`, `39` | PHY: oscillators per board (`airoha,pma-ncpo`), downstream counters, interrupt, status dump without `0x021c`, restart in every state but ready |
+| `04`..`15`, `25`, `26` | MAC and PLOAM: link loss, emergency stop, MPI around a reset, burst overhead, address checks, dying gasp, whole messages |
+| `16`..`18`, `29` | EN7571: I2C errors, safety latches, optional software loop |
+| `19`..`24`, `28` | OMCI against G.988: MIB sync, attributes, alarms, performance counters, untagged frames; KUnit tests; no transmission without a real serial number |
+| `30` | emergency stop and listen-only mode as load-time options; listening only is the default |
+| `31`, `32` | quieter log while waiting for the OLT; no impossible temperatures |
+| `33`..`38` | OMCI: preview groups, multicast GEM ports, reset, partial Set; multicast, rate limits, filters, priorities and an IP host carried out |
 
-which stops `make target/linux/prepare` about twenty seconds in. Both jobs of CI
-run 38616337395 died on exactly that after 47 and 81 minutes of toolchain work.
-
-`930-53`..`930-59` are the other seven. They do edit upstream files, but `930-53`
-and `930-55` make `drivers/net/Kconfig` and `net/Kconfig` source
-`drivers/net/optical/Kconfig` and `net/xpon/Kconfig`, and those directories exist
-only in the same community branch: kconfig stops at the first of them twenty
-seconds into the kernel's configure step, which is why they left the default series
-as well.
-
-Without the community sources, `--with-pon` does not make any of the sixteen
-apply -- it only decides where the build stops, which is the honest behaviour for
-material this repository cannot ship. The default series is the 22 patches that
-touch files which exist upstream: `100`, `110`, `202-29`, `202-30`, `610-42x6`,
-`930-42`..`930-52` and `940-01`..`940-06`.
+Without `airoha,pma-ncpo` the PHY is programmed as before the series, so a
+GW040-NS keeps its setup.
 
 ## 2. Apply-order rule that bit us
 
@@ -98,19 +87,18 @@ evidence, never applied.
 
 ## 4. What this gives, and does not give
 
-It builds the full xPON stack (7 modules in the rootfs, autoloaded) and the
-driver probes on hardware: `/sys/class/xpon` exists, `luci` OMCI pages and
-`omci.agent` answer (identity empty until provisioned). It does **not** give
-a working PON link: GPON reaches O1->O2 but downstream never resolves (MAC
-IRQ 39/40 quiet, OMCI counters zero). Ordered evidence, register figures
-and the next read-only probe are in
-[docs/pon-port.md](../../docs/pon-port.md) sections 15+.
+It builds the full xPON stack. `airoha-xpon` is loaded by `/etc/init.d/gpon`, by
+default in `listen` mode: the laser stays off until you ask for it. So does the module
+when something else loads it: only `gpon_listen_only=0` lets it send. It does
+**not** give a proven PON link on this board. The last run on real hardware, with
+the first eight `950` patches, went from O1 to O2 and received nothing; the causes
+found since are listed in [docs/pon-port.md](../../docs/pon-port.md) section 22.
 
 **Hazards.** Never drive **GPIO 16** (the laser TX-disable line) without
 knowing the polarity, and never make it unavailable: an optical transmitter
 that fires on a live PON when it should not is a physical hazard to the
-operator's eyes and to the upstream network. Bring-up stays dark (fibre
-unplugged) until the link is understood. The laser BOB calibration and the
+operator's eyes and to the upstream network. Follow the order in
+[docs/gpon-bringup.md](../../docs/gpon-bringup.md). The laser BOB calibration and the
 GPON serial are per-unit data and must never be copied between devices or
 committed here. Never write slot A, the factory block or the trailing raw
 region of the SPI-NAND -- see

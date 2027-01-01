@@ -1,0 +1,302 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+'use strict';
+
+/*
+ * The IP host config data of the ONU (class 134, instance 0): what the OLT sets
+ * becomes a netifd interface, what the interface gets is what the OLT reads.
+ *
+ * The interface has a routing table of its own and is in no firewall zone, so
+ * that the router neither uses it nor offers anything on it.
+ */
+
+import * as fs from 'fs';
+import * as omci from 'omci';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+import * as uloop from 'uloop';
+
+const CLASS_BRIDGE_PORT = 47;
+const CLASS_VLAN_OPERATION = 78;
+const CLASS_VLAN_FILTER = 84;
+const CLASS_IP_HOST = 134;
+const CLASS_EXTENDED_VLAN = 171;
+const TP_IP_HOST = 4;
+const HOST = 0;
+
+const DHCP = 0x01, PING = 0x02, TRACEROUTE = 0x04, STACK = 0x08;
+
+const INTERFACE = 'omci_iphost';
+const TABLE = '134';
+const POLL_MS = 3000;
+const SEARCH_MS = 500;
+
+const ubus = connect();
+const settings = cursor().get_all('omci', 'iphost') || {};
+const device = int(cursor().get('omci', 'main', 'device') || '0', 0);
+
+let applied = null;	/* what the interface was made from */
+
+function byte(hex, offset) {
+	return int(substr(hex, offset * 2, 2), 16);
+}
+
+function word(hex, offset) {
+	return int(substr(hex, offset * 2, 4), 16);
+}
+
+function address(hex, offset) {
+	return join('.', map([ 0, 1, 2, 3 ], i => byte(hex, offset + i)));
+}
+
+function address_hex(value) {
+	return join('', map(split(value || '0.0.0.0', '.'), n => sprintf('%02x', int(n))));
+}
+
+function mask_hex(bits) {
+	return join('', map([ 0, 8, 16, 24 ], i =>
+		sprintf('%02x', bits == null ? 0 :
+			(0xff00 >> max(0, min(8, bits - i))) & 0xff)));
+}
+
+/* A string of the MIB, in hex, without the nulls at its end; "" if empty */
+function identifier(hex, offset, size) {
+	return replace(substr(hex, offset * 2, size * 2), /(00)+$/, '');
+}
+
+function string_hex(value, size) {
+	let out = '';
+
+	for (let i = 0; i < size; i++)
+		out += sprintf('%02x', i < length(value) ? ord(value, i) : 0);
+	return out;
+}
+
+function netdev() {
+	let ifindex = omci.status(device)?.ifindex;
+
+	for (let name in fs.lsdir('/sys/class/net') || [])
+		if (ifindex && +fs.readfile(`/sys/class/net/${name}/ifindex`) == ifindex)
+			return name;
+	return null;
+}
+
+function mib(attribute, offset, hex) {
+	/* The kernel takes the attributes in the mask from the whole layout. */
+	let data = '';
+
+	while (length(data) < offset * 2)
+		data += '00';
+	if (omci.mib_set(device, CLASS_IP_HOST, HOST, attribute, data + hex) == null)
+		warn(`omci-iphost: cannot write the MIB: ${omci.error()?.message}\n`);
+}
+
+/*
+ * The VLAN of the host on the PON: what class 171 or 78 of the host adds, else
+ * the only one that the filter on the network side of its bridge lets through.
+ */
+function vlan() {
+	let objects = omci.mib_list(device) || [];
+	let bridges = {}, ports = {}, found = {};
+
+	if (settings.vlan != null && settings.vlan != '')
+		return int(settings.vlan) || 0;
+
+	for (let o in objects) {
+		if (o.class_id == CLASS_EXTENDED_VLAN &&
+		    o.extended_vlan?.association_type == 3 &&
+		    o.extended_vlan.associated_me == HOST)
+			for (let rule in o.extended_vlan.rules)
+				if (rule.filter_outer_pbit == 15 &&
+				    rule.filter_inner_pbit >= 14 &&
+				    rule.treat_inner_pbit != 15 &&
+				    rule.treat_inner_vid > 0 && rule.treat_inner_vid < 4095)
+					return rule.treat_inner_vid;
+		if (o.class_id == CLASS_VLAN_OPERATION && byte(o.data, 0) &&
+		    ((byte(o.data, 4) == 1 && word(o.data, 5) == HOST) ||
+		     (byte(o.data, 4) == 0 && o.entity_id == HOST)))
+			return word(o.data, 1) & 0xfff;
+		if (o.class_id == CLASS_BRIDGE_PORT && byte(o.data, 3) == TP_IP_HOST &&
+		    word(o.data, 4) == HOST)
+			bridges[word(o.data, 0)] = true;
+	}
+	for (let o in objects)
+		if (o.class_id == CLASS_BRIDGE_PORT && bridges[word(o.data, 0)])
+			ports[o.entity_id] = true;
+	for (let o in objects)
+		if (o.class_id == CLASS_VLAN_FILTER && ports[o.entity_id])
+			for (let entry in o.vlan_filter?.entries)
+				if (entry.vid)
+					found[entry.vid] = true;
+	return length(found) == 1 ? int(keys(found)[0]) : 0;
+}
+
+function wanted(host) {
+	let options = byte(host.data, 0);
+	let port = netdev();
+	let config;
+
+	if (!(options & STACK) || !port)
+		return null;
+	let vid = vlan();
+
+	config = {
+		name: INTERFACE,
+		device: vid ? `${port}.${vid}` : port,
+		ip4table: TABLE,
+		peerdns: false,
+		delegate: false
+	};
+	if (options & DHCP) {
+		let id = identifier(host.data, 7, 25);
+
+		config.proto = 'dhcp';
+		config.hostname = '*';
+		if (id != '')
+			config.clientid = id;
+		return config;
+	}
+	if (address(host.data, 32) == '0.0.0.0' || address(host.data, 36) == '0.0.0.0')
+		return null;
+	config.proto = 'static';
+	config.ipaddr = [ address(host.data, 32) ];	/* netifd ignores a string here */
+	config.netmask = address(host.data, 36);
+	if (address(host.data, 40) != '0.0.0.0')
+		config.gateway = address(host.data, 40);
+	return config;
+}
+
+/* The firewall forgets its sets when it is reloaded, so look every time. */
+function firewall(options, ip) {
+	let want = {
+		omci_host: ip,
+		omci_ping: ip && (options & PING) ? ip : null,
+		omci_trace: ip && (options & TRACEROUTE) ? ip : null
+	};
+	let commands = '';
+
+	for (let name, value in want) {
+		let p = fs.popen(`nft -j list set inet fw4 ${name} 2>/dev/null`);
+		let now = null;
+
+		try {
+			for (let item in json(p.read('all')).nftables)
+				if (item.set)
+					now = item.set.elem || [];
+		} catch (e) {
+		}
+		p?.close();
+		if (now == null)	/* no firewall, or not up yet */
+			return;
+		if (length(now) == (value ? 1 : 0) && (!value || now[0] == value))
+			continue;
+		commands += `flush set inet fw4 ${name}\n`;
+		if (value)
+			commands += `add element inet fw4 ${name} { ${value} }\n`;
+	}
+	if (commands != '') {
+		let p = fs.popen('nft -f -', 'w');
+
+		p.write(commands);
+		if (p.close())
+			warn('omci-iphost: cannot change the firewall\n');
+	}
+}
+
+function status() {
+	return ubus.call(`network.interface.${INTERFACE}`, 'status');
+}
+
+function remove() {
+	if (status())
+		ubus.call(`network.interface.${INTERFACE}`, 'remove');
+}
+
+function report(host, attribute, offset, hex) {
+	if (substr(host.data, offset * 2, length(hex)) != hex)
+		mib(attribute, offset, hex);
+}
+
+function poll() {
+	let host = omci.mib_get(device, CLASS_IP_HOST, HOST);
+
+	/* A new driver has a new MIB. */
+	if (host == null) {
+		let port = netdev();
+		let mac = port && fs.readfile(`/sys/class/net/${port}/address`);
+
+		remove();
+		applied = null;
+		firewall(0, null);
+		if (!mac)
+			return;
+		mac = replace(trim(mac), /:/g, '');
+		mib(0x4000, 1, mac);
+		return;
+	}
+
+	let options = byte(host.data, 0);
+	let config = wanted(host);
+	let signature = config ? sprintf('%J', config) : null;
+	let now = status();
+
+	if (signature != applied || (config && !now)) {
+		remove();
+		now = null;
+		applied = null;
+		if (config) {
+			/* False is no answer, null an error; netifd answers nothing. */
+			ubus.call('network', 'add_dynamic', config);
+			if (!length(ubus.list('network')))
+				;	/* netifd starts later than this */
+			else if (ubus.error())
+				warn(`omci-iphost: cannot add ${INTERFACE}: ${ubus.error()}\n`);
+			else
+				applied = signature;
+		}
+	}
+
+	let ip = now?.up ? now['ipv4-address']?.[0] : null;
+
+	firewall(options, ip?.address);
+
+	/* Without DHCP the kernel answers with what the OLT set. */
+	if (!(options & DHCP))
+		return;
+
+	let gateway = null;
+
+	for (let route in [ ...(now?.route || []), ...(now?.inactive?.route || []) ])
+		if (route.target == '0.0.0.0' && !route.mask)
+			gateway ??= route.nexthop;
+
+	let dns = [ ...(now?.['dns-server'] || []), ...(now?.inactive?.['dns-server'] || []) ];
+	let domain = [ ...(now?.['dns-search'] || []), ...(now?.inactive?.['dns-search'] || []) ];
+
+	report(host, 0x00f8, 52,
+	       address_hex(ip?.address) + mask_hex(ip?.mask) + address_hex(gateway) +
+	       address_hex(ip ? dns[0] : null) + address_hex(ip ? dns[1] : null));
+	report(host, 0x0004, 72, string_hex(ip ? domain[0] || '' : '', 25));
+	report(host, 0x0002, 97, string_hex(ip ? now.data?.hostname || '' : '', 25));
+}
+
+function quit() {
+	remove();
+	firewall(0, null);
+	omci.mib_delete(device, CLASS_IP_HOST, HOST);
+	uloop.end();
+}
+
+uloop.init();
+uloop.signal('SIGTERM', quit);
+uloop.signal('SIGINT', quit);
+/* One of an earlier run may have other settings. */
+remove();
+poll();
+uloop.interval(POLL_MS, poll);
+/* The OLT asks for the host soon after the driver is there. */
+uloop.interval(SEARCH_MS, () => {
+	if (netdev() && omci.mib_get(device, CLASS_IP_HOST, HOST) == null)
+		poll();
+});
+uloop.run();

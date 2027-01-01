@@ -1,0 +1,294 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: fix OMCI service table -ENOSPC (-28) and silence M7-m trace UART stalls
+
+Fixes two live hardware issues observed in v1.0.14-gw040ns once EN7523
+reached GPON O5 + OMCI with VNPT Nokia/ALCL OLT:
+
+1. AIROHA_XPON_MAX_SERVICES (32 -> 256): Nokia/ALCL OLT provisions
+   multiple T-CONTs (0x8000, 0x8001) and GEM ports (271, 320, ...) across
+   8 priority queues; combined with make-before-break replacement in
+   omci_agent_apply_services_locked(), the 32-slot software array in
+   airoha_eth.c overflowed with -ENOSPC (-28) on UNI 0x1 GEM 320 T-CONT
+   0x8001 queue 7, triggering OMCI rollback and OLT Deactivate_ONU-ID.
+   Each struct airoha_xpon_service_cfg is 16 bytes (256 entries = 4 KiB).
+
+2. Silence M7-m trace pr_info -> pr_debug: 950-04 left synchronous
+   pr_info() traces on every omci_xmit, replace_service, delete_service,
+   and netlink config_get call, adding ~5.6 ms per call (200-400 ms per
+   OMCI reconcile) of 115200-baud serial console blocking in the OMCI
+   agent path.
+
+Preserves all 950-22/950-25 runtime gating (default-off, 0600, zero
+persistent override) and all R10 optical safety protections untouched.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -32,7 +32,7 @@
+ #define AIROHA_FE_MC_MAX_VLAN_TABLE	64
+ #define AIROHA_FE_MC_MAX_VLAN_PORT	16
+ #define AIROHA_NUM_TX_IRQ		2
+-#define AIROHA_XPON_MAX_SERVICES	32
++#define AIROHA_XPON_MAX_SERVICES	256
+ #define HW_DSCP_NUM			2048
+ #define IRQ_QUEUE_LEN(_n)		((_n) ? 1024 : 2048)
+ #define TX_DSCP_NUM(_n) 	\
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1959,7 +1959,7 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_set_olt_profile\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_set_olt_profile\n");
+ 	if (!state || state->effective == OMCI_OLT_PROFILE_UNSPEC ||
+ 	    state->effective == OMCI_OLT_PROFILE_AUTO)
+ 		return -EINVAL;
+@@ -1985,7 +1985,7 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_set_operational\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_set_operational\n");
+ 	mutex_lock(&priv->link_state_lock);
+ 	priv->omci_operational = operational;
+ 	mutex_unlock(&priv->link_state_lock);
+@@ -2029,7 +2029,7 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_config_changed\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_config_changed\n");
+ 	if (!identity)
+ 		return;
+ 
+@@ -2068,7 +2068,7 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_get_ani_topology\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_get_ani_topology\n");
+ 	if (!topology)
+ 		return -EINVAL;
+ 
+@@ -2098,7 +2098,7 @@
+ 	unsigned int channel = 0;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_set_tcont\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_set_tcont\n");
+ 	ret = gpon_set_omci_tcont_hw(priv, entity_id, alloc_id, valid,
+ 				     &channel);
+ 	if (ret) {
+@@ -2132,7 +2132,7 @@
+ 	if (gem_port_id < GPON_MAX_GEM_ID &&
+ 	    test_bit(gem_port_id, priv->encrypted_gems))
+ 		encrypted = true;
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_set_gem_port\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_set_gem_port\n");
+ 	ret = gpon_set_gem_port_hw(priv, gem_port_id, valid, encrypted);
+ 	if (ret)
+ 		return ret;
+@@ -2153,7 +2153,7 @@
+ 	unsigned int tcont_index;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_replace_service\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_replace_service\n");
+ 	if (!service || service->multicast || service->vlan_treatment_valid ||
+ 	    service->direction == OMCI_GEM_PORT_DIRECTION_ANI_TO_UNI)
+ 		return -EOPNOTSUPP;
+@@ -2231,7 +2231,7 @@
+ 	struct xpon_priv *priv = hw_priv;
+ 	u16 gem_port_id;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_delete_service\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_delete_service\n");
+ 	if (!airoha_eth_xpon_del_service(priv->gdm_dev, cookie,
+ 					  &gem_port_id))
+ 		return -ENOENT;
+@@ -2250,7 +2250,7 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_set_uni\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_set_uni\n");
+ 	dev_dbg(priv->dev, "OMCI UNI port %#x requested %s\n", entity_id,
+ 		enable ? "enabled" : "disabled");
+ 
+@@ -3301,7 +3301,7 @@
+ 	struct xpon_priv *priv = hw_priv;
+ 	int ret = 0;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_start\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_start\n");
+ 	if (READ_ONCE(priv->started))
+ 		return 0;
+ 
+@@ -3329,7 +3329,7 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_hw_stop\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_hw_stop\n");
+ 	if (!READ_ONCE(priv->started))
+ 		return;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_gpon_omci.c
++++ b/drivers/net/ethernet/airoha/airoha_gpon_omci.c
+@@ -17,7 +17,7 @@
+ 	struct airoha_gpon_omci *omci = omci_device_priv(odev);
+ 	int ret;
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_start_transport\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_start_transport\n");
+ 	ret = airoha_eth_xpon_control_start(omci->gdm_dev);
+ 	if (ret)
+ 		return ret;
+@@ -33,7 +33,7 @@
+ {
+ 	struct airoha_gpon_omci *omci = omci_device_priv(odev);
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_stop_transport\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_stop_transport\n");
+ 	airoha_gpon_omci_hw_stop(omci->hw_priv);
+ 	airoha_eth_xpon_control_stop(omci->gdm_dev);
+ }
+@@ -43,7 +43,7 @@
+ {
+ 	struct airoha_gpon_omci *omci = omci_device_priv(odev);
+ 
+-	pr_info("M7-m trace: airoha_gpon_omci_xmit\n");
++	pr_debug("M7-m trace: airoha_gpon_omci_xmit\n");
+ 	return airoha_eth_xmit_xpon_oam(omci->gdm_dev, skb, 0, gem_port_id);
+ }
+ 
+--- a/net/xpon/omci/core.c
++++ b/net/xpon/omci/core.c
+@@ -181,7 +181,7 @@
+ 	void *hdr;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_get\n");
++	pr_debug("M7-m trace: omci_cmd_get\n");
+ 	mutex_lock(&omci_devices_lock);
+ 	odev = omci_get_from_info(info);
+ 	if (!odev) {
+@@ -225,7 +225,7 @@
+ 	struct omci_device *odev;
+ 	int ret = 0;
+ 
+-	pr_info("M7-m trace: omci_cmd_bind\n");
++	pr_debug("M7-m trace: omci_cmd_bind\n");
+ 	mutex_lock(&omci_devices_lock);
+ 	odev = omci_get_from_info(info);
+ 	if (!odev) {
+@@ -260,7 +260,7 @@
+ 	struct net *owner_net = NULL;
+ 	int ret = 0;
+ 
+-	pr_info("M7-m trace: omci_cmd_unbind\n");
++	pr_debug("M7-m trace: omci_cmd_unbind\n");
+ 	mutex_lock(&omci_devices_lock);
+ 	odev = omci_get_from_info(info);
+ 	if (!odev) {
+@@ -378,7 +378,7 @@
+ 	u32 tx_len;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_tx\n");
++	pr_debug("M7-m trace: omci_cmd_tx\n");
+ 	if (!pdu_attr)
+ 		return -EINVAL;
+ 
+@@ -706,7 +706,7 @@
+ 	u16 class_id;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_class_get\n");
++	pr_debug("M7-m trace: omci_cmd_class_get\n");
+ 	if (!info->attrs[OMCI_ATTR_CLASS_ID])
+ 		return -EINVAL;
+ 	class_id = nla_get_u16(info->attrs[OMCI_ATTR_CLASS_ID]);
+@@ -733,7 +733,7 @@
+ 	u32 next_index;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_class_next\n");
++	pr_debug("M7-m trace: omci_cmd_class_next\n");
+ 	if (info->attrs[OMCI_ATTR_INDEX])
+ 		index = nla_get_u32(info->attrs[OMCI_ATTR_INDEX]);
+ 
+@@ -759,7 +759,7 @@
+ 	u8 value;
+ 	int ret = 0;
+ 
+-	pr_info("M7-m trace: omci_cmd_agent_set\n");
++	pr_debug("M7-m trace: omci_cmd_agent_set\n");
+ 	mutex_lock(&omci_devices_lock);
+ 	odev = omci_get_from_info(info);
+ 	if (!odev) {
+@@ -831,7 +831,7 @@
+ 	void *hdr;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_config_get\n");
++	pr_debug("M7-m trace: omci_cmd_config_get\n");
+ 	if (!info->attrs[OMCI_ATTR_CONFIG_KEY])
+ 		return -EINVAL;
+ 	key = nla_get_u16(info->attrs[OMCI_ATTR_CONFIG_KEY]);
+@@ -878,7 +878,7 @@
+ 	u16 key;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_config_set\n");
++	pr_debug("M7-m trace: omci_cmd_config_set\n");
+ 	if (!info->attrs[OMCI_ATTR_CONFIG_KEY] || !value)
+ 		return -EINVAL;
+ 	key = nla_get_u16(info->attrs[OMCI_ATTR_CONFIG_KEY]);
+@@ -912,7 +912,7 @@
+ 	u16 entity_id;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_mib_get\n");
++	pr_debug("M7-m trace: omci_cmd_mib_get\n");
+ 	if (!info->attrs[OMCI_ATTR_CLASS_ID] ||
+ 	    !info->attrs[OMCI_ATTR_ENTITY_ID])
+ 		return -EINVAL;
+@@ -946,7 +946,7 @@
+ 	struct omci_device *odev;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_mib_set\n");
++	pr_debug("M7-m trace: omci_cmd_mib_set\n");
+ 	if (!info->attrs[OMCI_ATTR_CLASS_ID] ||
+ 	    !info->attrs[OMCI_ATTR_ENTITY_ID])
+ 		return -EINVAL;
+@@ -987,7 +987,7 @@
+ 	u16 entity_id;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_mib_delete\n");
++	pr_debug("M7-m trace: omci_cmd_mib_delete\n");
+ 	if (!info->attrs[OMCI_ATTR_CLASS_ID] ||
+ 	    !info->attrs[OMCI_ATTR_ENTITY_ID])
+ 		return -EINVAL;
+@@ -1013,7 +1013,7 @@
+ 	struct omci_device *odev;
+ 	int ret = 0;
+ 
+-	pr_info("M7-m trace: omci_cmd_mib_reset\n");
++	pr_debug("M7-m trace: omci_cmd_mib_reset\n");
+ 	mutex_lock(&omci_devices_lock);
+ 	odev = omci_get_from_info(info);
+ 	if (!odev) {
+@@ -1036,7 +1036,7 @@
+ 	u32 next_index;
+ 	int ret;
+ 
+-	pr_info("M7-m trace: omci_cmd_mib_next\n");
++	pr_debug("M7-m trace: omci_cmd_mib_next\n");
+ 	if (info->attrs[OMCI_ATTR_INDEX])
+ 		index = nla_get_u32(info->attrs[OMCI_ATTR_INDEX]);
+ 

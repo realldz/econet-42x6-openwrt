@@ -6,9 +6,11 @@ config agent 'main'
 	option dying_gasp '1'
 	option reset_mib '0'
 
-	# OLT interoperability policy: auto, generic, nokia-alcl, dasan,
+	# OLT interoperability policy. "auto" turns vendor quirks on as soon as the
+	# OLT names its vendor; "generic" is what registered on a Nokia ISAM in the field.
+	# Values: auto, generic, nokia-alcl, dasan,
 	# huawei, fiberhome, zte, or unspecified.
-	option olt_profile 'auto'
+	option olt_profile 'generic'
 	option olt_profile_force 'unspecified'
 
 	# ONU identity. Empty values leave the kernel/driver source unchanged.
@@ -31,3 +33,12 @@ config agent 'main'
 
 	# Last built-in profile applied through RPC/LuCI.
 	option profile ''
+
+# The IP address that some OLTs give the ONU itself, for management. It is of no
+# use to the subscriber, so it is off. Nothing but ping and traceroute answers on
+# it, and those only if the OLT asks for them.
+config iphost 'iphost'
+	option enabled '0'
+
+	# VLAN on the PON. Empty takes the one that the OLT configured.
+	option vlan ''

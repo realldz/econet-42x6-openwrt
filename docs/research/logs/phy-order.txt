@@ -1,0 +1,16 @@
+# PHY register writes of this driver against the vendor function run in an emulator
+# Untouched registers start as all zeros and as all ones.
+
+ok    bring-up 25 MHz, registers start at 0x0: 34 writes, same order and values
+ok    counters 25 MHz, registers start at 0x0: 5 writes, same order and values
+ok    bring-up 25 MHz, registers start at 0xffffffff: 34 writes, same order and values
+ok    counters 25 MHz, registers start at 0xffffffff: 5 writes, same order and values
+ok    bring-up 40 MHz, registers start at 0x0: 51 writes, same order and values
+ok    counters 40 MHz, registers start at 0x0: 5 writes, same order and values
+ok    bring-up 40 MHz, registers start at 0xffffffff: 51 writes, same order and values
+ok    counters 40 MHz, registers start at 0xffffffff: 5 writes, same order and values
+ok    band search, registers start at 0x0: 14 writes, same order and values
+ok    band search, registers start at 0xffffffff: 14 writes, same order and values
+ok    band search with a 25 MHz crystal (none): 0 writes, same order and values
+ok    ready, TDC never settles: 16 writes, same order and values
+ok    ready, TDC settles at once: 4 writes, same order and values

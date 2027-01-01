@@ -1,0 +1,204 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: hooks to retire the channels of the xPON port
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_regs.h	2026-12-19 12:51:52.959220499 +0700
++++ b/drivers/net/ethernet/airoha/airoha_regs.h	2026-12-19 12:51:52.965915298 +0700
+@@ -172,6 +172,8 @@
+ 
+ #define REG_GDM_FWD_CFG(_n)		GDM_BASE(_n)
+ #define GDM_PAD_EN_MASK			BIT(28)
++#define GDM_DROP_OVERSIZE_MASK		BIT(25)
++#define GDM_DROP_RUNT_MASK		BIT(24)
+ #define GDM_DROP_CRC_ERR_MASK		BIT(23)
+ #define GDM_IP4_CKSUM_MASK		BIT(22)
+ #define GDM_TCP_CKSUM_MASK		BIT(21)
+@@ -208,10 +210,18 @@
+ #define REG_GDM_CHN_RLS(_n)		(GDM_BASE(_n) + 0x20)
+ #define MBI_RX_AGE_SEL_MASK		GENMASK(26, 25)
+ #define MBI_TX_AGE_SEL_MASK		GENMASK(18, 17)
++#define GDM_CHANNEL_RETIRE_CHANNEL_MASK	GENMASK(8, 4)
++#define GDM_CHANNEL_RETIRE_DONE		BIT(1)
++#define GDM_CHANNEL_RETIRE_RELEASE	BIT(0)
+ 
+ #define REG_GDM_TXCHN_EN(_n)		(GDM_BASE(_n) + 0x24)
+ #define REG_GDM_RXCHN_EN(_n)		(GDM_BASE(_n) + 0x28)
+ #define REG_CDM_HWF_CHN_EN(_n)		(CDM_BASE(_n) + 0x0c)
++/* One bit per TX channel that still holds a queued frame. */
++#define REG_GDM_TX_CHN_VLD(_n)		(GDM_BASE(_n) + 0x70)
++
++#define GDM2_RETIRE_TX_CHN_MASK		GENMASK(15, 0)
++#define GDM2_RETIRE_TIMEOUT_MS		10
+ 
+ /* GPON downstream traffic uses GDM2 receive channels 0 and 1. */
+ #define EN7523_GDM2_GPON_RX_CHN_MASK	GENMASK(1, 0)
+--- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-19 12:51:52.961307711 +0700
++++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-19 12:51:52.966055172 +0700
+@@ -701,6 +701,7 @@
+ 	enum airoha_xpon_mode xpon_mode;
+ 	bool xpon_started;
+ 	bool xpon_control_started;
++	bool xpon_tx_stopped;
+ 	/* Protects the xPON state consumed by netdev and ethtool callbacks. */
+ 	spinlock_t xpon_state_lock;
+ 	struct airoha_xpon_link_state xpon_link;
+@@ -931,6 +932,9 @@
+ 				  enum airoha_xpon_mode mode, bool enable);
+ int airoha_eth_set_xpon_tcont_channel(struct net_device *netdev,
+ 				      unsigned int channel, bool enable);
++void airoha_eth_xpon_retire_all(struct net_device *netdev);
++int airoha_eth_xpon_retire_channel(struct net_device *netdev,
++				   unsigned int channel);
+ int airoha_get_fe_port(struct airoha_gdm_dev *dev);
+ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
+ 			     struct airoha_gdm_dev *dev);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-19 12:51:52.963424569 +0700
++++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-19 12:51:52.966380289 +0700
+@@ -4,7 +4,9 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ #include <linux/bitops.h>
++#include <linux/delay.h>
+ #include <linux/export.h>
++#include <linux/iopoll.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+@@ -393,6 +395,126 @@
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_set_xpon_tcont_channel);
+ 
++static bool airoha_retire_channel_done(struct airoha_eth *eth,
++				       unsigned int channel)
++{
++	u32 rls = airoha_fe_rr(eth, REG_GDM_CHN_RLS(AIROHA_GDM2_IDX));
++	u32 vld = airoha_fe_rr(eth, REG_GDM_TX_CHN_VLD(AIROHA_GDM2_IDX));
++
++	return (rls & GDM_CHANNEL_RETIRE_DONE) && !(vld & BIT(channel));
++}
++
++static int airoha_retire_channel_hw(struct airoha_eth *eth,
++				    unsigned int channel)
++{
++	const u32 mask = GDM_CHANNEL_RETIRE_CHANNEL_MASK |
++			 GDM_CHANNEL_RETIRE_DONE | GDM_CHANNEL_RETIRE_RELEASE;
++	bool done;
++	int ret;
++
++	airoha_fe_rmw(eth, REG_GDM_CHN_RLS(AIROHA_GDM2_IDX), mask,
++		      FIELD_PREP(GDM_CHANNEL_RETIRE_CHANNEL_MASK, channel) |
++		      GDM_CHANNEL_RETIRE_RELEASE);
++	ret = read_poll_timeout(airoha_retire_channel_done, done, done,
++				USEC_PER_MSEC,
++				GDM2_RETIRE_TIMEOUT_MS * USEC_PER_MSEC, true,
++				eth, channel);
++	airoha_fe_rmw(eth, REG_GDM_CHN_RLS(AIROHA_GDM2_IDX), mask, 0);
++
++	return ret;
++}
++
++int airoha_eth_xpon_retire_channel(struct net_device *netdev,
++				   unsigned int channel)
++{
++	struct airoha_gdm_dev *dev;
++	struct airoha_qdma *qdma;
++	u32 hwf, cfg, cfg1;
++	int ret;
++
++	ret = airoha_eth_validate_xpon_gdm2(netdev, &dev);
++	if (ret)
++		return ret;
++	if (channel >= 32)
++		return -EINVAL;
++
++	qdma = &dev->eth->qdma[1];
++	hwf = airoha_fe_rr(dev->eth, REG_CDM_HWF_CHN_EN(2));
++	airoha_fe_wr(dev->eth, REG_CDM_HWF_CHN_EN(2), hwf & ~BIT(channel));
++
++	cfg = airoha_qdma_rr(qdma, REG_PSE_BUF_USAGE_CFG);
++	cfg1 = airoha_qdma_rr(qdma, REG_PSE_BUF_USAGE_CFG1);
++	airoha_qdma_set(qdma, REG_PSE_BUF_USAGE_CFG, PSE_BUF_ESTIMATE_EN_MASK);
++	airoha_qdma_rmw(qdma, REG_PSE_BUF_USAGE_CFG1,
++			PSE_BUF_CHAN_THR_MASK | PSE_BUF_TOTAL_THR_MASK,
++			FIELD_PREP(PSE_BUF_CHAN_THR_MASK, 1) |
++			FIELD_PREP(PSE_BUF_TOTAL_THR_MASK, 0x40));
++	usleep_range(1000, 2000);
++
++	ret = airoha_retire_channel_hw(dev->eth, channel);
++
++	airoha_qdma_wr(qdma, REG_PSE_BUF_USAGE_CFG1, cfg1);
++	airoha_qdma_wr(qdma, REG_PSE_BUF_USAGE_CFG, cfg);
++	airoha_fe_wr(dev->eth, REG_CDM_HWF_CHN_EN(2), hwf);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_xpon_retire_channel);
++
++void airoha_eth_xpon_retire_all(struct net_device *netdev)
++{
++	struct airoha_gdm_dev *dev;
++	u32 txchn, rxchn, hwf, lpbk, fwd, vld;
++	int ret;
++
++	if (airoha_eth_validate_xpon_gdm2(netdev, &dev))
++		return;
++
++	WRITE_ONCE(dev->xpon_tx_stopped, true);
++	synchronize_net();
++
++	txchn = airoha_fe_rr(dev->eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX));
++	rxchn = airoha_fe_rr(dev->eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX));
++	hwf = airoha_fe_rr(dev->eth, REG_CDM_HWF_CHN_EN(2));
++	lpbk = airoha_fe_rr(dev->eth, REG_GDM_LPBK_CFG(AIROHA_GDM2_IDX));
++	fwd = airoha_fe_rr(dev->eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX));
++
++	airoha_fe_wr(dev->eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX),
++		     GDM2_RETIRE_TX_CHN_MASK);
++	airoha_fe_wr(dev->eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX), 0);
++	airoha_fe_wr(dev->eth, REG_CDM_HWF_CHN_EN(2), 0);
++	airoha_fe_wr(dev->eth, REG_GDM_LPBK_CFG(AIROHA_GDM2_IDX),
++		     FIELD_PREP(LPBK_GAP_MASK, 0x40) |
++		     FIELD_PREP(LPBK_LEN_MASK, 500) |
++		     LBK_CHAN_MODE_MASK | LPBK_EN_MASK);
++	airoha_fe_wr(dev->eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
++		     GDM_DROP_OVERSIZE_MASK | GDM_DROP_RUNT_MASK |
++		     GDM_DROP_CRC_ERR_MASK | GDM_IP4_CKSUM_MASK |
++		     GDM_TCP_CKSUM_MASK | GDM_UDP_CKSUM_MASK |
++		     GDM_STRIP_CRC_MASK |
++		     FIELD_PREP(GDM_UCFQ_MASK, FE_PSE_PORT_DROP) |
++		     FIELD_PREP(GDM_BCFQ_MASK, FE_PSE_PORT_DROP) |
++		     FIELD_PREP(GDM_MCFQ_MASK, FE_PSE_PORT_DROP) |
++		     FIELD_PREP(GDM_OCFQ_MASK, FE_PSE_PORT_DROP));
++
++	ret = read_poll_timeout(airoha_fe_rr, vld, !vld, USEC_PER_MSEC,
++				300 * USEC_PER_MSEC, false, dev->eth,
++				REG_GDM_TX_CHN_VLD(AIROHA_GDM2_IDX));
++	if (ret)
++		netdev_warn(netdev,
++			    "GDM2 upstream still holds frames on channels %#x\n",
++			    vld);
++
++	airoha_fe_wr(dev->eth, REG_GDM_LPBK_CFG(AIROHA_GDM2_IDX), lpbk);
++	airoha_fe_wr(dev->eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX), fwd);
++	airoha_fe_wr(dev->eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX), txchn);
++	airoha_fe_wr(dev->eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX), rxchn);
++	airoha_fe_wr(dev->eth, REG_CDM_HWF_CHN_EN(2), hwf);
++
++	WRITE_ONCE(dev->xpon_tx_stopped, false);
++}
++EXPORT_SYMBOL_GPL(airoha_eth_xpon_retire_all);
++
+ static int airoha_eth_xpon_start(struct airoha_gdm_dev *dev)
+ {
+ 	int ret = 0;
+@@ -3876,6 +3998,9 @@
+ 	u8 fport;
+ 
+ 	rcu_read_lock();
++	if (unlikely(READ_ONCE(dev->xpon_tx_stopped)))
++		goto error;
++
+ 	qdma = rcu_dereference(dev->qdma);
+ 	if (!xpon && (dev->flags & AIROHA_PRIV_F_XPON_MANAGED) &&
+ 	    dev->xpon_mode == AIROHA_XPON_MODE_GPON) {

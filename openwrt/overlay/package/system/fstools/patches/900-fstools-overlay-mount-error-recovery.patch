@@ -1,0 +1,135 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] fstools: preserve NAND on overlay mount failure and use RAM recovery
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/mount_root.c
++++ b/mount_root.c
+@@ -14,6 +14,8 @@
+ #include <sys/mount.h>
+ #include <sys/types.h>
+ #include <sys/stat.h>
++#include <sys/statfs.h>
++#include <linux/magic.h>
+ #include <unistd.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -70,7 +72,16 @@
+ 	}
+ 
+ 	/* There isn't extroot, so just try to mount "rootfs_data" */
+-	volume_init(data);
++	if (!data) {
++		struct statfs fs;
++
++		/* A missing/unreadable data volume must not leave SquashFS RO. */
++		if (!statfs("/", &fs) && fs.f_type == SQUASHFS_MAGIC)
++			return ramoverlay_recovery();
++		return 0;
++	}
++	if (volume_init(data))
++		return ramoverlay_recovery();
+ 	switch (volume_identify(data)) {
+ 	case FS_NONE:
+ 		ULOG_WARN("no usable overlay filesystem found, using tmpfs overlay\n");
+@@ -89,12 +100,13 @@
+ 	case FS_F2FS:
+ 	case FS_JFFS2:
+ 	case FS_UBIFS:
+-		mount_overlay(data);
+-		break;
++		return mount_overlay(data);
+ 
+ 	case FS_SNAPSHOT:
+ 		mount_snapshot(data);
+ 		break;
++	default:
++		return ramoverlay_recovery();
+ 	}
+ 
+ 	return 0;
+@@ -115,7 +127,13 @@
+ static int
+ done(int argc, char *argv[1])
+ {
+-	struct volume *v = volume_find("rootfs_data");
++	struct volume *v;
++
++	if (!access(OVERLAY_RECOVERY_MARKER, F_OK)) {
++		ULOG_WARN("overlay recovery active: skipping persistent overlay finalization\n");
++		return 0;
++	}
++	v = volume_find("rootfs_data");
+ 
+ 	if (!v)
+ 		return -1;
+--- a/libfstools/libfstools.h
++++ b/libfstools/libfstools.h
+@@ -47,6 +47,8 @@
+ extern int pivot(char *new, char *old);
+ extern int fopivot(char *rw_root, char *ro_root);
+ extern int ramoverlay(void);
++extern int ramoverlay_recovery(void);
++#define OVERLAY_RECOVERY_MARKER "/tmp/.fstools-overlay-recovery"
+ 
+ extern int find_overlay_mount(char *overlay);
+ extern char* find_mount(char *mp);
+--- a/libfstools/mount.c
++++ b/libfstools/mount.c
+@@ -20,6 +20,7 @@
+ #include <stdio.h>
+ #include <unistd.h>
+ #include <string.h>
++#include <fcntl.h>
+ 
+ #include "libfstools.h"
+ 
+@@ -166,8 +167,28 @@
+ int
+ ramoverlay(void)
+ {
+-	mkdir("/tmp/root", 0755);
+-	mount("tmpfs", "/tmp/root", "tmpfs", MS_NOATIME, "mode=0755");
++	if (mkdir("/tmp/root", 0755) && errno != EEXIST)
++		return -1;
++	if (mount("tmpfs", "/tmp/root", "tmpfs", MS_NOATIME, "mode=0755")) {
++		ULOG_ERR("failed to mount tmpfs recovery overlay: %m\n");
++		return -1;
++	}
+ 
+ 	return fopivot("/tmp/root", "/rom");
+ }
++
++/* Do not retry, format or copy a failed persistent overlay later in boot. */
++int
++ramoverlay_recovery(void)
++{
++	int fd;
++
++	ULOG_WARN("persistent overlay unavailable; using volatile recovery overlay (no erase)\n");
++	fd = open(OVERLAY_RECOVERY_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++	if (fd < 0) {
++		ULOG_ERR("cannot create overlay recovery marker: %m\n");
++		return -1;
++	}
++	close(fd);
++	return ramoverlay();
++}
+--- a/libfstools/overlay.c
++++ b/libfstools/overlay.c
+@@ -454,7 +454,7 @@
+ 
+ 	err = overlay_mount_fs(v, overlay_mp);
+ 	if (err)
+-		return err;
++		return ramoverlay_recovery();
+ 
+ 	/*
+ 	 * Check for extroot config in overlay (rootfs_data) and if present then
+@@ -487,5 +487,5 @@
+ 		return ramoverlay();
+ 	}
+ 
+-	return -1;
++	return 0;
+ }

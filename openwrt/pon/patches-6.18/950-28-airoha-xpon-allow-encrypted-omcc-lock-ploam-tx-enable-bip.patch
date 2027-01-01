@@ -1,0 +1,133 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] airoha-xpon/phy: restore encrypted non-zero OMCC, lock PLOAM TX FIFO, enable EN7523 BIP
+
+1. Live hardware evidence from v1.0.16 on VNPT Nokia ISAM:
+   The OLT assigns OMCC GEM port 2 (Configure_Port-ID 0x0e), performs
+   AES key exchange + Request_Password, and then sends
+   Encrypted_Port-ID(port=2, mode=2 -> mode=3) and actually encrypts
+   downstream OMCI frames on GEM 2. Forcing applied=0 on GEM 2 caused
+   rx-packets=0, whereas allowing encryption on non-zero GEM 2 decrypted
+   399/399 OMCI frames cleanly in v1.0.15. Restore honouring mode=3 on
+   non-zero GEM ports (exempting only GEM 0) while preserving all 950-27
+   O5 PLOAM/OMCI diagnostics.
+
+2. Serialize upstream PLOAM TX FIFO writes with priv->ploam_tx_lock:
+   gpon_ber_timer_fn() (softirq every 1000 ms) and gpon_irq_work_fn()
+   (fsm_wq workqueue) both write 3 words into GPON_PLOAMu_WDATA without
+   synchronization, risking 32-bit word interleaving on SMP EN7523.
+
+3. Enable .has_gpon_bip = true on EN7523 PHY:
+   Directly verified against stock GW040-NS phy.ko phy_bip_counter()
+   which uses the exact same registers (0x0234 latch 0x04 / clear 0x08,
+   0x024c BIP counter) already accessed safely during EN7523 PHY init.
+
+No changes to R10 optical/laser/rogue-ONU safety, calibration, or the
+default-off en7523_allow_ext_preamble=false (0600) runtime parameter.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -481,6 +481,8 @@
+ 	/* BER measurement timer */
+ 	struct timer_list	ber_timer;
+ 	u32			ber_interval_ms;
++	/* Serializes 3-word upstream PLOAM TX FIFO writes (timer vs FSM). */
++	spinlock_t		ploam_tx_lock;
+ 	/* BIP errors, from the PHY read-and-clear counter, for REI and sysfs */
+ 	spinlock_t		bip_lock;
+ 	bool			bip_active;
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1291,20 +1291,25 @@
+ 			onu_id, type, times, msg->value[0], msg->value[1], msg->value[2]);
+ 
+ 	for (t = 0; t < times; t++) {
++		unsigned long flags;
+ 		u32 avail;
+-		int ret;
++		int wait_ret;
+ 
+-		ret = gpon_wait_ploam_tx_space(priv, &avail);
+-		if (ret) {
++		spin_lock_irqsave(&priv->ploam_tx_lock, flags);
++		wait_ret = gpon_wait_ploam_tx_space(priv, &avail);
++		if (!wait_ret) {
++			gpon_ploam_write_word(priv, msg->value[0]);
++			gpon_ploam_write_word(priv, msg->value[1]);
++			gpon_ploam_write_word(priv, msg->value[2]);
++		}
++		spin_unlock_irqrestore(&priv->ploam_tx_lock, flags);
++
++		if (wait_ret) {
+ 			dev_warn_ratelimited(priv->dev,
+ 					     "PLOAM TX FIFO timeout: avail=%u requested_words=%u copy=%d/%d\n",
+ 					     avail, PLOAM_WORDS, t + 1, times);
+ 			break;
+ 		}
+-
+-		gpon_ploam_write_word(priv, msg->value[0]);
+-		gpon_ploam_write_word(priv, msg->value[1]);
+-		gpon_ploam_write_word(priv, msg->value[2]);
+ 	}
+ }
+ 
+@@ -1901,12 +1906,15 @@
+ 	}
+ 
+ 	/*
+-	 * Per ITU-T G.984.3 12.2, the OMCC is never encrypted regardless of
+-	 * which GEM Port-ID the OLT assigns (0, ONU-ID, or another Port-ID).
+-	 */
+-	if (gem_port_id < GPON_MAX_GEM_ID)
+-		__clear_bit(gem_port_id, priv->encrypted_gems);
+-	ret = gpon_set_gem_port_hw(priv, gem_port_id, true, false);
++	 * Live hardware proof on VNPT Nokia ISAM (v1.0.16): the OLT assigns a
++	 * non-zero OMCC GEM port (e.g. GEM 2) and encrypts downstream OMCI
++	 * frames on it after sending Encrypted_Port-ID (mode=3). Only GEM 0
++	 * must remain unencrypted; honour OLT-announced encryption for any
++	 * non-zero OMCC GEM port.
++	 */
++	ret = gpon_set_gem_port_hw(priv, gem_port_id, true,
++				   gem_port_id && gem_port_id < GPON_MAX_GEM_ID &&
++				   test_bit(gem_port_id, priv->encrypted_gems));
+ 	if (ret) {
+ 		dev_err(priv->dev,
+ 			"failed to configure GPON OMCC GEM port %u: %d\n",
+@@ -1947,14 +1955,13 @@
+ {
+ 	struct xpon_priv *priv = hw_priv;
+ 	bool is_omcc = !port_id || port_id == priv->omcc_gem_port_id;
+-	bool want_enc = !is_omcc && encrypt_mode == 3;
++	bool want_enc = port_id && encrypt_mode == 3;
+ 	int ret;
+ 
+ 	/*
+-	 * The OMCC is never encrypted in GPON (G.984.3 12.2), even if an OLT
+-	 * (e.g. Nokia/ALCL) announces encrypt=3 for GEM 0 or the active OMCC
+-	 * Port-ID. Exempt both GEM 0 and the active OMCC Port-ID, and apply
+-	 * encryption for all other service GEM ports.
++	 * Keep GEM 0 unencrypted, but honour OLT-announced encryption (mode=3)
++	 * on non-zero GEM ports including non-zero OMCC ports (e.g. Nokia ISAM
++	 * GEM 2, which sends AES-encrypted downstream OMCI after mode=3).
+ 	 */
+ 	ret = gpon_set_gem_port_hw(priv, port_id, true, want_enc);
+ 	if (ret) {
+@@ -4595,6 +4602,7 @@
+ 		goto err_destroy_fsm_wq;
+ 
+ 	priv->ber_interval_ms = 1000;
++	spin_lock_init(&priv->ploam_tx_lock);
+ 	spin_lock_init(&priv->bip_lock);
+ 	timer_setup(&priv->ber_timer, gpon_ber_timer_fn, 0);
+ 
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -1795,6 +1795,7 @@
+ 
+ static const struct airoha_xpon_phy_soc_data airoha_en7523_xpon_phy_data = {
+ 	.name = "EN7523",
++	.has_gpon_bip = true,
+ 	.min_size = EN7523_XPON_PHY_MIN_SIZE,
+ 	.gpon_bit_delay_reg = XPON_GPON_TX_BIT_DELAY,
+ 	.gpon_bit_delay_mask = XPON_GPON_TX_BIT_DELAY_MASK,

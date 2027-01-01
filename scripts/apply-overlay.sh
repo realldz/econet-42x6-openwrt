@@ -19,11 +19,8 @@
 #   4. always runs openwrt/pon/apply-pon.sh (route-A stub: airoha_wed.h) and
 #      openwrt/omci/apply-omci.sh (omci-agent + luci-app-omci, UAPI sync).
 #
-# --with-pon adds openwrt/pon/patches-6.18/ -- sixteen xPON patches that patch,
-# or make kconfig source, files this repository does not carry -- and applies
-# openwrt/pon/buildroot-patches/0006-0007, which select the xPON symbols and
-# declare the packages: both need the community sources.  See docs/pon-port.md.
-# Without those sources, the flag alone only moves where the build stops.
+# --with-pon adds the xPON, OMCI and optical drivers: sources, kernel patches,
+# packages and the service that loads them.  See docs/gpon-bringup.md.
 #
 # It is idempotent: re-running it on an already-patched tree succeeds.
 #
@@ -83,6 +80,9 @@ if git -C "$OWRT" rev-parse --git-dir >/dev/null 2>&1; then
 		exit 1
 	fi
 	echo "==> OpenWrt tree at pinned revision ${OPENWRT_COMMIT:0:12} (${OPENWRT_COMMIT_DATE})"
+	# getver.sh counts from the upstream branch and says r0+36779 in a clone without
+	# one.  The string ends up in the compiler and from there in the kernel.
+	[ -f "$OWRT/version" ] || echo "$OPENWRT_REVISION" > "$OWRT/version"
 else
 	echo "==> WARNING: $OWRT is not a git tree; cannot verify the revision."
 	echo "    Patch context is only guaranteed for $OPENWRT_COMMIT."
@@ -142,7 +142,7 @@ echo "    debug modules  package/kernel/{pciedbg,ringwatch}/  (built, not instal
 # ---------------------------------------------------------------------------
 owns="$REPO/openwrt/overlay/target/linux/$TARGET/patches-$KERNEL_SERIES"
 # The --with-pon series lands in the same directory, so it has to count as shipped
-# here too: otherwise every --with-pon run reports its own sixteen patches as stale.
+# here too: otherwise every --with-pon run reports its own patches as stale.
 owns_pon="$REPO/openwrt/pon/patches-$KERNEL_SERIES"
 stale=0
 # Only a patch that the tree's own git does not track and this repo does not ship
@@ -195,30 +195,19 @@ fi
 #      apply-pon.sh is always run: it installs the airoha_wed.h stub, which the
 #      board's own Ethernet patches do include.
 #
-#      The xPON patches are not part of the default series any more, and the
-#      reason is measured rather than a preference.  Nine of them -- 930-60 and
-#      950-01..08 -- modify net/xpon/**, airoha_xpon.[ch], phy-airoha-xpon.c and
-#      airoha_gpon_omci.c, which exist in the community airoha_en7523_all branch
-#      and not in this repository: they were in the author's local tree.  Added to
-#      a clean tree they do not fail usefully, they fail as
-#
-#          can't find file to patch at input line 4
-#          No file to patch.  Skipping patch.
-#          1 out of 1 hunk ignored
-#          Patch failed!  Please fix .../950-01-...patch
-#
-#      and that stops `make target/linux/prepare` about twenty seconds in, which
-#      is what both jobs of CI run 38616337395 died on after 47 and 81 minutes of
-#      toolchain work.  The other seven -- 930-53..930-59 -- do edit upstream
-#      files, but two of them make the kernel's Kconfig source net/xpon/Kconfig
-#      and drivers/net/optical/Kconfig, which only that branch has, so kconfig
-#      stops on the first of them twenty seconds into the kernel's configure step.
-#      All sixteen live in openwrt/pon/patches-6.18/ now and are copied in only
-#      with --with-pon, for somebody who has the community sources.
+#      The xPON drivers are not part of the default series: 930-53 and 930-55
+#      make kconfig read directories that only openwrt/pon/files brings, and an M2
+#      image has no optical and no xPON code by definition.  --with-pon adds the
+#      sources, the patches, the packages and the service.  docs/ci.md, traps 9
+#      to 11, has what happened while they were not kept apart.
 # ---------------------------------------------------------------------------
 echo
 echo "==> route-A PON overlay (airoha_wed.h stub)"
-bash "$REPO/openwrt/pon/apply-pon.sh" "$OWRT"
+if [ "$WITH_PON" = "1" ]; then
+	bash "$REPO/openwrt/pon/apply-pon.sh" "$OWRT" --with-pon
+else
+	bash "$REPO/openwrt/pon/apply-pon.sh" "$OWRT"
+fi
 
 if [ "$WITH_PON" = "1" ]; then
 	echo
@@ -227,14 +216,7 @@ if [ "$WITH_PON" = "1" ]; then
 	if [ -d "$PON_PATCHES" ]; then
 		cp -a "$PON_PATCHES/." "$OWRT/target/linux/$TARGET/patches-$KERNEL_SERIES/"
 		ls -1 "$PON_PATCHES"
-		cat <<'EOF'
-    Added to the series.  Nine of them modify files this repository does not carry
-    -- net/xpon/**, airoha_xpon.[ch], phy-airoha-xpon.c, airoha_gpon_omci.c -- and
-    two of the other seven make kconfig source net/xpon/Kconfig and
-    drivers/net/optical/Kconfig, so the build only works if the community
-    airoha_en7523_all sources are in the tree too.  Without them the kernel stage
-    stops at the first of these patches.  See docs/pon-port.md.
-EOF
+		echo "    Added to the series; the sources they patch come from openwrt/pon/files."
 	fi
 
 	# 0006 and 0007 used to be steps 6 and 7 of the default series, and that made
@@ -268,8 +250,7 @@ EOF
     These declare kmod-optical-frontend, kmod-xpon, kmod-xpon-omci, kmod-xpon-oam,
     kmod-phy-airoha-xpon and kmod-airoha-xpon, and switch their kernel symbols on.
     Without --with-pon they are not applied, so the M2 image carries no optical and
-    no xPON code -- which is what it is for: the optical frontend needs the per-unit
-    BOB laser calibration blob that is not published with the images.
+    no xPON code.  Read docs/gpon-bringup.md before the first use on a board.
 EOF
 fi
 echo

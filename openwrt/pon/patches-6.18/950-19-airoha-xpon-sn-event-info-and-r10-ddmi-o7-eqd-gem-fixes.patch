@@ -1,0 +1,218 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: promote GPON SN event (phy_tx_bursts) + DDMI/O7/EqD/GEM/PLOAM fixes
+
+- Promote 'GPON SN event' (phy_tx_frames/phy_tx_bursts, SN regs, delays) to
+  dev_info_ratelimited so burst counters are visible on hardware without DYNAMIC_DEBUG.
+- Demote noisy M12-isr log to dev_dbg.
+- (#32/#33) en7571_tx_power_ddmi(): validate cal & div, s64 clamp [1, 65535].
+- (#23/#24) Only update gpon_o7_tx_off when HW TX disable/rearm succeeds.
+- (#26) Update encrypted_gems only after gpon_set_gem_port_hw() succeeds.
+- (#20) Bounds-check O5 EqD byte_delay in s64.
+- (#15) Log rate-limited warning on dropped PLOAM RX queue frames.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/net/optical/airoha/en7571_ddmi.c
++++ b/drivers/net/optical/airoha/en7571_ddmi.c
+@@ -88,13 +88,21 @@
+ 	}
+ 
+ 	div = pwradc_up - (s32)dn;
+-	if (div)
++	if (k1 == EN7571_FLASH_ERASED || div <= 0 || tx_up <= 0) {
++		dev_dbg(priv->lddla.dev, "invalid Tx power calibration (k1=%#x div=%d)\n",
++			k1, div);
++		priv->lddla.ddmi_tx_power = 0;
++		return 0;
++	}
++
++	{
++		s64 scaled;
++
+ 		tx_now = (s32)div_s64((s64)((s32)now - (s32)dn) * tx_up, div);
+-	else
+-		dev_dbg(priv->lddla.dev, "invalid Tx power point\n");
+-
+-	/* mW x100 -> SFF-8472 0.1 uW; the word never reports zero. */
+-	priv->lddla.ddmi_tx_power = (tx_now == 0) ? 1 : (u16)(100 * tx_now);
++		scaled = (s64)tx_now * 100;
++		/* Clamp in 64-bit so high power never wraps u16 (e.g. 80000 -> 14464). */
++		priv->lddla.ddmi_tx_power = (u16)clamp_t(s64, scaled, 1, 65535);
++	}
+ 	return priv->lddla.ddmi_tx_power;
+ }
+ 
+--- a/drivers/net/optical/airoha/en7571_txrx.c
++++ b/drivers/net/optical/airoha/en7571_txrx.c
+@@ -690,10 +690,12 @@
+ {
+ 	u16 p = priv->lddla.ddmi_tx_power;
+ 	u16 b = priv->lddla.ddmi_current;
+-	bool high_pwr = p > EN7571_TX_PWR_HIGH_THLD;
++	bool pwr_valid = p > 0;
++	bool high_pwr = pwr_valid && p > EN7571_TX_PWR_HIGH_THLD;
+ 	bool high_bias = b > EN7571_TX_BIAS_HIGH_THLD;
+ 
+-	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_POWER, p < EN7571_TX_PWR_LOW_THLD);
++	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_POWER,
++			 pwr_valid && p < EN7571_TX_PWR_LOW_THLD);
+ 	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_POWER, high_pwr);
+ 	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_BIAS, b < EN7571_TX_BIAS_LOW_THLD);
+ 	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_BIAS, high_bias);
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1408,7 +1408,10 @@
+ 		msg.value[2] = gpon_ploam_read_word(priv);
+ 
+ 		gpon_fastpath_assign_onu_id(priv, &msg);
+-		gpon_ploam_rx_queue_push(priv, &msg);
++		if (!gpon_ploam_rx_queue_push(priv, &msg))
++			dev_warn_ratelimited(priv->dev,
++					    "GPON PLOAM RX queue full; dropped type=%#04x\n",
++					    (msg.value[0] >> 16) & 0xff);
+ 	}
+ }
+ 
+@@ -1501,7 +1504,17 @@
+ 		B = K & 7;
+ 		a = (((int_byte_delay + (A & 3)) <= 3) ? 0 : 8) +
+ 		    (A - (A & 3)) - (A & 3);
+-		priv->byte_delay += (u32)(a << 3);
++		{
++			s64 next = (s64)priv->byte_delay + ((s64)a << 3);
++
++			if (next < 0 || next > U32_MAX) {
++				dev_err(priv->dev,
++					"GPON O5 EqD byte_delay overflow (%lld); rejecting\n",
++					next);
++				return;
++			}
++			priv->byte_delay = (u32)next;
++		}
+ 		priv->bit_delay   = (u32)B;
+ 	} else {
+ 		K = -delta - (int)priv->bit_delay;
+@@ -1509,7 +1522,17 @@
+ 		B = (A << 3) - K;
+ 		a = ((int_byte_delay >= (A & 3)) ? 0 : 8) +
+ 		    (A - (A & 3)) - (A & 3);
+-		priv->byte_delay -= (u32)(a << 3);
++		{
++			s64 next = (s64)priv->byte_delay - ((s64)a << 3);
++
++			if (next < 0 || next > U32_MAX) {
++				dev_err(priv->dev,
++					"GPON O5 EqD byte_delay underflow (%lld); rejecting\n",
++					next);
++				return;
++			}
++			priv->byte_delay = (u32)next;
++		}
+ 		priv->bit_delay   = (u32)B;
+ 	}
+ 
+@@ -1883,20 +1906,24 @@
+ 	 * high-entropy frames with random MACs and nonsense ethertypes, which
+ 	 * is ciphertext handed up undecrypted.
+ 	 */
+-	if (port_id && encrypt_mode == 3)
+-		__set_bit(port_id, priv->encrypted_gems);
+-	else
+-		__clear_bit(port_id, priv->encrypted_gems);
+-	ret = gpon_set_gem_port_hw(priv, port_id, true,
+-				   test_bit(port_id, priv->encrypted_gems));
+-	if (ret)
+-		dev_err(priv->dev,
+-			"failed to update GEM port %u encryption: %d\n",
+-			port_id, ret);
+-	else
+-		dev_dbg(priv->dev,
+-			"GPON GEM encryption update: port=%u mode=%u\n",
+-			 port_id, encrypt_mode);
++	{
++		bool want_enc = port_id && encrypt_mode == 3;
++
++		ret = gpon_set_gem_port_hw(priv, port_id, true, want_enc);
++		if (ret) {
++			dev_err(priv->dev,
++				"failed to update GEM port %u encryption: %d\n",
++				port_id, ret);
++			return;
++		}
++		if (want_enc)
++			__set_bit(port_id, priv->encrypted_gems);
++		else
++			__clear_bit(port_id, priv->encrypted_gems);
++	}
++	dev_dbg(priv->dev,
++		"GPON GEM encryption update: port=%u mode=%u\n",
++		port_id, encrypt_mode);
+ }
+ 
+ static void gpon_cb_set_alloc_id(void *hw_priv, u16 alloc_id, bool allocate)
+@@ -2375,20 +2402,22 @@
+ 					 ret);
+ 		} else if (priv->gpon_o7_tx_off) {
+ 			/*
+-			 * This generation transmits from PHY power-on, and
+-			 * Upstream_Overhead will not release the transmitter
+-			 * that O7 gated: do it on leaving O7.
++			 * Only clear gpon_o7_tx_off once both TX enable and
++			 * frontend rearm succeed so SW state matches HW.
+ 			 */
+ 			ret = airoha_xpon_tx_enable(priv, true);
+ 			if (!ret)
+ 				ret = airoha_xpon_tx_rearm(priv->dev,
+ 							   priv->frontend);
+-			if (ret)
++			if (ret) {
+ 				dev_warn(priv->dev,
+-					 "failed to enable optical transmitter after GPON O7: %d\n",
++					 "failed to enable optical transmitter after GPON O7: %d; keeping O7 TX-off flag\n",
+ 					 ret);
++				airoha_xpon_tx_enable(priv, false);
++			} else {
++				priv->gpon_o7_tx_off = false;
++			}
+ 		}
+-		priv->gpon_o7_tx_off = false;
+ 		/*
+ 		 * Match the stock SDK for this generation: 0x058b is the
+ 		 * reset/O1 value, and activation starts from O2 with the
+@@ -2441,11 +2470,14 @@
+ 		 * enables the ONU again.
+ 		 */
+ 		ret = airoha_xpon_tx_enable(priv, false);
+-		if (ret)
+-			dev_warn(priv->dev,
+-				 "failed to disable optical transmitter in GPON O7: %d\n",
++		if (ret) {
++			dev_crit(priv->dev,
++				 "failed to confirm TX disable in GPON O7: %d (SW state kept unconfirmed)\n",
+ 				 ret);
+-		priv->gpon_o7_tx_off = true;
++			priv->gpon_o7_tx_off = false;
++		} else {
++			priv->gpon_o7_tx_off = true;
++		}
+ 		/*
+ 		 * Drop the ONU-ID, as the TO1 return to O2 does: the next
+ 		 * activation gets a new one from the OLT.
+@@ -3348,7 +3380,7 @@
+ 			sn_cfg = gpon_read(priv, GPON_SN_MSG_CFG);
+ 			phy_ret = airoha_xpon_phy_get_gpon_tx_counters(
+ 				priv->phy, &phy_tx_frames, &phy_tx_bursts);
+-			dev_dbg(priv->dev,
++			dev_info_ratelimited(priv->dev,
+ 				"GPON SN event: irq=%#08x cfg=%#010x threshold=%lu tx_power=%lu random_delay=%lu rsp=%#06x act=%u serial=%#010x/%#010x guard=%#010x type12=%#010x type3=%#010x pre_delay=%#010x dbg_dly=%#010x tx_sync=%#010x phy_tx=%#010x/%#010x phy_ret=%d\n",
+ 				 active, sn_cfg,
+ 				 FIELD_GET(SN_MSG_CFG_SN_REQ_THR_MASK, sn_cfg),
+@@ -3407,7 +3439,7 @@
+ 	u32 enabled, raw;
+ 
+ 	raw = gpon_read(priv, GPON_INT_STATUS);
+-	dev_info_ratelimited(priv->dev, "M12-isr: raw=%#x mac_enabled=%u\n",
++	dev_dbg(priv->dev, "M12-isr: raw=%#x mac_enabled=%u\n",
+ 			     raw, READ_ONCE(priv->mac_enabled));
+ 	if (!raw)
+ 		return IRQ_NONE;

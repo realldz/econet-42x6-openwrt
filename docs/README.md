@@ -25,6 +25,10 @@ in.
 
 | Document | Contents |
 |---|---|
+| [gpon-bringup.md](gpon-bringup.md) | GPON on a real board: modes, safety, the ten steps to a proven link, what has been checked and what has not. |
+| [gpon-silicon-test.md](gpon-silicon-test.md) | One round of hardware tests with `gpon-test`: stages, stop conditions, what each proves, what is taken over from the GW040-NS. |
+| [security-2026-12.md](security-2026-12.md) | Packages with known holes in older images, uhttpd first, and what to do. |
+| [research/README.md](research/README.md) | GPON research preview for review: state, safety, build, tests, [evidence](research/EVIDENCE.md), [patch inventory](research/PATCHES.md). |
 | [pon-port.md](pon-port.md) | The xPON/optical port: what compiles, what the `airoha_eth.h` API mismatch blocks, and what the optional stage 2 material contains. |
 
 ## Procedures

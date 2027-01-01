@@ -17,8 +17,8 @@ The board has two vendor slots. Slot A (`tclinux`) keeps the stock image; OpenWr
 slot B, `tclinux_slave`, which the vendor dual-image logic selects with the `bootflag` byte
 ([booting.md](booting.md) section 1.3). The board device tree
 ([`en7523-vgp42x6v1.dts`](../openwrt/overlay/target/linux/airoha/dts/en7523-vgp42x6v1.dts)) declares
-seven fixed partitions; `/proc/mtd` on a running OpenWrt reports ten, because `mtdsplit_fit` derives
-three more from slot B at boot:
+seven fixed partitions (and `bob`, `u-boot-env` and `nand-backup`, which lie inside or outside of them); `/proc/mtd` on a running OpenWrt also lists three that
+`mtdsplit_fit` derives from slot B at boot:
 
 | mtd | label | flash offset | size | note |
 |---|---|---|---|---|
@@ -51,6 +51,15 @@ which the kernel auto-attaches (`UBI: auto-attach mtd7`) before `mount_root` swi
 upgrade loses nothing: `sysupgrade` overwrites mtd3, while mtd7 -- holding `/etc/config` and the
 dropbear host keys -- is untouched. The overlay is deliberately not on `rootfs_data` (mtd6), which
 lives *inside* slot B and is discarded on every upgrade.
+
+**If the overlay cannot be mounted**, the system comes up on a tmpfs overlay with the defaults of the
+image, so the LAN and SSH stay reachable. Nothing on the flash is erased or formatted. The log says
+`persistent overlay unavailable; using volatile recovery overlay (no erase)` and
+`/tmp/.fstools-overlay-recovery` exists; what you change in that state is gone after a reboot. Before
+the patches in `openwrt/overlay/package/system/fstools/patches/` the root stayed read-only in that
+case: no network, no logd, only the serial console. That was easy to hit on a new install, where the
+UBI volume does not exist yet and JFFS2 on mtd6 is tried first: cut the power during the first boot
+and the half-written page fails its ECC check at the next one. MODEL-TESTED, not seen on this board.
 
 ## 2. `platform.sh`: what `sysupgrade` needs
 
@@ -155,6 +164,29 @@ is `mknod /dev/mtd3 c 90 6`.
 The only sanctioned write target is slot B, `0x28C0000`-`0x50C0000`, and in practice only through
 `sysupgrade` or `mtd write` on `tclinux_slave`.
 
+### A copy of the whole flash
+
+Make one before the first install, and keep it private: it holds the serial number, the laser
+calibration and passwords of that unit. Without it nobody can restore the raw region above. The vendor
+partitions leave that region out, and the community U-Boot 2026.01 has no command to send a file, so
+use the RAM image. Its last partition, `nand-backup`, is the whole chip, read-only. On the PC:
+
+```
+ssh root@192.168.1.1 'cat /dev/$(sed -n "s/^\(mtd[0-9]*\):.*nand-backup.*/\1/p" /proc/mtd)ro' > nand-1.bin
+```
+
+Run it again as `nand-2.bin`. Both files must have 134217728 bytes and the same checksum. `cat` does
+not report pages that the ECC could not repair, so look at the counter after reading; it must be 0:
+
+```
+grep . /sys/class/mtd/mtd*/ecc_failures
+```
+
+An error only in `rootfs_data` (read `/dev/mtdNro` of each partition to find out) is a torn page in the
+overlay of OpenWrt itself, from a power cut, and does no harm. If anything else fails, do not install
+anything. The copy has no spare area (OOB) and no ECC
+bytes: it is good for `mtd write`, not for a chip programmer in raw mode.
+
 ## 6. Bad blocks and the vendor BMT
 
 The vendor bad-block table on this unit, read from a full-chip dump:
@@ -187,6 +219,75 @@ If a board ever does need kernel-managed BMT, the work is: wire `airoha_bmt` int
 dispatch, keep any `mediatek,bmt-remap-range` away from the raw region `0x6900000`-`0x8000000`, and
 check from the log that the driver *reads* the existing table instead of rewriting it. **None of that
 has been tried** -- see section 9.
+
+## 6a. First installation with U-Boot 2026.01
+
+**EXPERIMENTAL.** One owner has replaced the vendor boot loader by a community build of U-Boot 2026.01
+and started OpenWrt from slot B with it; the same owner went back to the vendor firmware and forth
+again several times, by writing the 512 KiB boot loader over the UART, with neither slot erased. That
+part is SILICON-VERIFIED on one unit. With an image of this branch it is not tried yet.
+
+Needed first, and no installation without all of it:
+
+1. a serial console, and the way to write the boot loader over the UART tried at least once;
+2. the original boot loader of this unit (`mtd0`, 512 KiB) stored on the PC;
+3. a copy of the whole flash, made and checked as in section 5 with the RAM image;
+4. slot A still holds the vendor firmware: `head -c 4 /dev/mtd2 | hexdump -C` shows `48 44 52 32`.
+
+Then, from the RAM image, not from U-Boot:
+
+```
+sha256sum /tmp/image.bin        # compare with SHA256SUMS of the release
+sysupgrade -T /tmp/image.bin    # must print nothing
+sysupgrade -n /tmp/image.bin    # writes slot B only
+```
+
+U-Boot has to load the FIT from slot B. This reads the whole slot, so it does not depend on the size
+of the image:
+
+```
+mtd read spi-nand0 0x88000000 0x28C0000 0x2800000; bootm 0x88000000
+```
+
+Type it by hand for the first boot. Put it into `bootcmd` only when that worked.
+
+**Never** run `mtd erase spi-nand0 0x28C0000 0x5340000`, which one guide has. The last number is a
+length: it erases up to `0x7C00000`, with the `bob` block (GPON serial number and laser calibration),
+`bootflag` and `RAWB`. Nothing brings these back but the copy from step 3.
+
+**Settings are not kept at first.** They need a UBI volume in `data` (mtd7). Without it the first boot uses
+JFFS2 in slot B, and that does not survive a reboot on this flash: JFFS2 writes a marker into the spare
+area of a block and the data later, but both share one ECC code in the W25N01K, so the next mount fails
+(`cannot read OOB for EB at ..., error -74`). From the second boot on, the system starts with the defaults
+of the image, on a RAM overlay; LAN and SSH work, nothing on the flash is erased.
+
+For a test that is enough, and `data` stays as the vendor firmware left it. To keep settings, make the
+volume once, from the installed system. **This erases `data`, where the vendor firmware keeps its
+settings.** Whether that firmware builds `data` again by itself is UNKNOWN, so do it only with the checked
+copy from step 3, which can bring it back.
+
+```
+grep data /proc/mtd                        # must show mtd7: 01400000 00020000 "data"
+ubiformat /dev/mtd7 -y && ubiattach -p /dev/mtd7
+ubimkvol /dev/ubi0 -N rootfs_data -m && sync && reboot
+```
+
+After the reboot `grep overlay /proc/mounts` must say `ubifs`. Then a sysupgrade without `-n` keeps the
+settings too.
+
+**Way back.** Vendor firmware: write the original boot loader back, slot A is untouched. OpenWrt that
+does not start: boot the RAM image and install again. Slot B with bad blocks: see section 6; the kernel
+does not read the table of the vendor, so with entries in that table do not install.
+
+| Step | State |
+|---|---|
+| U-Boot 2026.01 starts a FIT from slot B | SILICON-VERIFIED, one unit, another image |
+| back to the vendor firmware and forth | SILICON-VERIFIED, one unit, before this image |
+| only slot B is written, power cut while writing, installing again, upgrade, downgrade | MODEL-TESTED |
+| wrong, cut off, changed or too large image is refused | MODEL-TESTED |
+| without the UBI volume: starts with the defaults after every reboot, LAN works | MODEL-TESTED; the same JFFS2 fault was seen on a GW040-NS |
+| the commands for the UBI volume; settings over reboot and power cut with it | MODEL-TESTED |
+| any of it with this image on a board | UNKNOWN |
 
 ## 7. Upgrading without losing state, and verifying the flash
 

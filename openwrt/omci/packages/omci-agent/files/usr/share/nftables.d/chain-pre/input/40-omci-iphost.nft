@@ -1,0 +1,4 @@
+# It answers what the OLT allows and has no other services, whatever the zone says.
+ip daddr @omci_ping icmp type echo-request limit rate 100/second counter accept comment "OMCI IP host: ping"
+ip daddr @omci_trace udp dport 33434-33534 limit rate 100/second counter reject with icmp type port-unreachable comment "OMCI IP host: traceroute"
+ip daddr @omci_host ct state new counter drop comment "OMCI IP host: nothing else"

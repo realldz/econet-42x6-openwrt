@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:09:41 +0700
+Subject: [PATCH] net: airoha: xpon: keep downstream PLOAM messages whole
+
+The interrupt handler and the poll both empty the receive FIFO, three words
+to a message. When one interrupts the other they swap words.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 5 +++++
+ drivers/net/ethernet/airoha/airoha_xpon.h | 2 ++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 1f6b800..5257e27 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1526,7 +1526,10 @@ static void gpon_fastpath_assign_onu_id(struct xpon_priv *priv,
+ static void gpon_drain_ploam_fifo_irq(struct xpon_priv *priv)
+ {
+ 	int budget = GPON_PLOAM_RX_QUEUE_LEN - 1;
++	unsigned long flags;
+ 
++	/* The poll and the interrupt must not share out one message. */
++	spin_lock_irqsave(&priv->ploam_rx_lock, flags);
+ 	while (budget--) {
+ 		struct ploam_msg msg;
+ 		u32 depth;
+@@ -1546,6 +1549,7 @@ static void gpon_drain_ploam_fifo_irq(struct xpon_priv *priv)
+ 					    "GPON PLOAM RX queue full; dropped type=%#04x\n",
+ 					    (msg.value[0] >> 16) & 0xff);
+ 	}
++	spin_unlock_irqrestore(&priv->ploam_rx_lock, flags);
+ }
+ 
+ static bool gpon_ploam_log_o5_type(enum gpon_state st, u8 type)
+@@ -4835,6 +4839,7 @@ static int airoha_xpon_init_gpon(struct platform_device *pdev,
+ 	if (!priv->fsm_wq)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&priv->ploam_rx_lock);
+ 	mutex_init(&priv->tcont_lock);
+ 	mutex_init(&priv->omci_profile_lock);
+ 	mutex_init(&priv->omci_config_lock);
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.h b/drivers/net/ethernet/airoha/airoha_xpon.h
+index 2bf9e7f..4db6d4d 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -504,6 +504,8 @@ struct xpon_priv {
+ 	u32			ber_interval_ms;
+ 	/* Serializes 3-word upstream PLOAM TX FIFO writes (timer vs FSM). */
+ 	spinlock_t		ploam_tx_lock;
++	/* Keeps the words of a downstream PLOAM together (interrupt vs poll). */
++	spinlock_t		ploam_rx_lock;
+ 	/* BIP errors, from the PHY read-and-clear counter, for REI and sysfs */
+ 	spinlock_t		bip_lock;
+ 	bool			bip_active;

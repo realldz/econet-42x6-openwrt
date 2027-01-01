@@ -5,7 +5,9 @@ OpenWrt board support for the **Econet / vG vGP-42X6V1** GPON ONU
 
 This is a work-in-progress port, not a finished product. **Ethernet, Wi-Fi, a
 persistent install, the optical frontend and the xPON driver probe work on real
-hardware; the GPON link itself does not (O1->O2, downstream open).** Read
+hardware. GPON works in simulation and is not proven on this board:
+[docs/research](docs/research/README.md) has the state and the evidence, and
+[docs/gpon-bringup.md](docs/gpon-bringup.md) is what to read before you connect a fibre.** Read
 [Status](#status) before you assume anything, and read
 [Six things that will bite you](#six-things-that-will-bite-you) before you
 build.
@@ -37,21 +39,12 @@ build.
 * **Route-A xPON/optical work** (`openwrt/pon/`, `openwrt/omci/`,
   `openwrt/pon/buildroot-patches/0007-*`): the control plane (`omci-agent`,
   `luci-app-omci`) is applied by default, and so is the `940-01`..`940-06`
-  Ethernet/PCS port that the board's 4xGbE needs. The kernel side of the xPON stack
-  is not: sixteen patches in `openwrt/pon/patches-6.18/` -- the `930-53`..`930-59`
-  Kconfig/Makefile hooks and the nine that touch the community xPON sources
-  themselves (`930-60`, `950-01`..`950-08`) -- plus the symbol selection and the
-  kmod packages (`buildroot-patches/0006`-`0007`) need `--with-pon` **and** the
-  `airoha_en7523_all` sources, which this repository does not carry. That is
-  deliberate and load-bearing: the default series sets no
-  `CONFIG_XPON`, `CONFIG_XPON_OMCI`, `CONFIG_PHY_AIROHA_XPON`, `CONFIG_AIROHA_XPON_V1`
-  or `CONFIG_OPTICAL_FRONTEND`, so an M2 image carries no optical and no xPON code at
-  all. It used to set all six, and the kernel then tried to build `net/xpon/` and
-  `drivers/net/optical/` -- sources that are not here -- and died eighteen seconds
-  into `make target/linux/compile`; see [pon-port.md](docs/pon-port.md). Measured
-  on the author's own tree, which did carry those sources: 7 modules that self-load,
-  the driver probes, GPON reaches O1->O2, downstream unresolved. Unit identity is
-  redacted (placeholders in git, real serial from flash, empty password).
+  Ethernet/PCS port that the board's 4xGbE needs. The kernel side of the xPON stack,
+  its sources included, comes with `--with-pon`; the default series sets no
+  `CONFIG_XPON*` and no `CONFIG_OPTICAL_FRONTEND`, so an M2 image has no optical and
+  no xPON code at all. With it, `/etc/init.d/gpon` starts in `listen` mode: the laser
+  stays off until you set `gpon.main.mode='on'`. Serial number and laser calibration
+  are read from the unit's own flash; nothing per-unit is in git.
 * A **helper that writes a unit MAC into the default eeprom blob**
   ([`tools/mt7916_eeprom_mac.py`](tools/mt7916_eeprom_mac.py)), so a second board
   does not come up wearing the first board's address -- only needed for Image
@@ -386,7 +379,7 @@ openwrt/
     package/kernel/{pciedbg,ringwatch}/     diagnostic kernel modules
   dbg/              diagnostic patches for --with-mt76-debug, never shipped
   pon/              route-A xPON staging (airoha_wed.h stub) + README;
-                    patches-6.18/ holds the sixteen xPON kernel patches
+                    patches-6.18/ holds the xPON kernel patches
   omci/             omci-agent + luci-app-omci + canonical UAPI + apply-omci.sh
   pon/buildroot-patches/  optical-frontend and xPON symbols + kmod packages
                     (0006-0007); both pon patch sets need `--with-pon`

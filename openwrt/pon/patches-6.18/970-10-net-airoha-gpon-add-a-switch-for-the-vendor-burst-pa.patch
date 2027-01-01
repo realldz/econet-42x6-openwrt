@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:16:27 +0700
+Subject: [PATCH] net: airoha: gpon: add a switch for the vendor burst
+ parameters
+
+The vendor firmware programs a fixed guard time and another layout of the
+preamble lengths. The present values work on the GW040-NS, so they stay the
+default. gpon_vendor_overhead makes a comparison on a new board possible
+without a new build.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_xpon.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 3652a81..543d73c 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -64,6 +64,17 @@ module_param(xpon_stop_before_ploam, bool, 0644);
+ MODULE_PARM_DESC(xpon_stop_before_ploam,
+ 		 "stop GPON bring-up before ploam_start (default 0; set 1 for safe bring-up)");
+ 
++/*
++ * The vendor firmware of the EN7523 boards uses a guard time of 20 bits for
++ * every OLT and puts the preamble lengths into other bits of G_PLOu_PRMBL_TYPE1_2
++ * than this driver. Both ways have reached O5 on real hardware, so this only
++ * serves to compare them on a new board.
++ */
++static bool gpon_vendor_overhead;
++module_param(gpon_vendor_overhead, bool, 0644);
++MODULE_PARM_DESC(gpon_vendor_overhead,
++		 "program guard time and preamble lengths like the vendor firmware (default 0)");
++
+ static bool xpon_allow_uncalibrated = false;
+ module_param(xpon_allow_uncalibrated, bool, 0644);
+ MODULE_PARM_DESC(xpon_allow_uncalibrated,
+@@ -1683,7 +1694,7 @@ static void gpon_cb_set_overhead(void *hw_priv,
+ 	if (priv->match_data->gpon_guard_bits_override)
+ 		effective_guard_bits =
+ 			priv->match_data->gpon_guard_bits_override;
+-	else if (!effective_guard_bits)
++	else if (!effective_guard_bits || gpon_vendor_overhead)
+ 		effective_guard_bits = GPON_PHY_GUARD_BIT_NUM;
+ 
+ 	dev_info(priv->dev,
+@@ -1705,6 +1716,8 @@ static void gpon_cb_set_overhead(void *hw_priv,
+ 
+ 	/* G_PLOu_PRMBL_TYPE1_2: t1 in upper 16 bits, t2 in lower 16 bits */
+ 	prmbl = ((u32)t1_pbits << 16) | t2_pbits;
++	if (gpon_vendor_overhead)
++		prmbl = ((u32)t2_pbits << 8) | t1_pbits;
+ 	gpon_write(priv, GPON_PLOu_PRMBL_TYPE1_2, prmbl);
+ 
+ 	/* G_PRE_ASSIGNED_DLY */

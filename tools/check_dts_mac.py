@@ -34,7 +34,8 @@ Checks:
 
   1. exactly one partition carries both `nvmem-cells` and `fixed-layout`, its
      `reg` is the window the CRC lives in (0x7C000 + 0x4000, not one erase
-     block), it is read-only, and it is the LAST partition of the table;
+     block), it is read-only, and it is the LAST partition of the table, but
+     for `whole@0`, the read-only view of the chip for a backup;
   2. it has `#address-cells = <1>` / `#size-cells = <1>` (the children's `reg`
      is read against them) and a child node named `ethaddr@19b` carrying
      `reg = <0x19B 0x11>` (where `ethaddr=` sits in the environment, 17 =
@@ -208,6 +209,16 @@ def check_dts(root, bad):
                    "root=/dev/mtdblock5, so inserting a partition before this one "
                    "shifts every index after it" %
                    (env, ", ".join(p.rsplit("/", 1)[1] for p in parts[parts.index(env) + 1:])))
+
+    rest = [p for p in children(table) if p not in parts]
+    if [p.rsplit("/", 1)[1] for p in rest] not in ([], ["whole@0"]):
+        bad.append("%s: unexpected nodes: %s" % (table, ", ".join(rest)))
+    elif rest:
+        if children(table)[-1] != rest[0]:
+            bad.append("%s is not the last node: it would shift the MTD indices" % rest[0])
+        if "read-only" not in nodes[rest[0]]:
+            bad.append("%s: not marked read-only; it covers the boot loader and the "
+                       "factory data" % rest[0])
 
     # -- 2. the cell node ------------------------------------------------------
     # `#nvmem-cell-cells` cannot be seen through parse_dts(): it drops every line

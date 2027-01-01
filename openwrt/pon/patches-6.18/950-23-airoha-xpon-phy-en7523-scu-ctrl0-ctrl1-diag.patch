@@ -1,0 +1,338 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] phy: airoha-xpon: diagnostic EN7523 SCU CTRL0/CTRL1 readback logging
+
+Strictly diagnostic patch (zero guard bypass, zero runtime SCU writes,
+zero optical/laser/calibration changes) to capture live EN7523 SCU
+PHY_CTRL0 (0x1fb00860), PHY_CTRL1 (0x1fb0092c), SSR3 (0x1fb000f0), and
+IOMUX_CTRL_3 (0x1fa20218) values across the full PHY lifecycle:
+- Before and after clear/IOMUX/PMA stages in airoha_en7523_xpon_phy_configure()
+- At PHY configured, PHY ready, and watchdog/session restart dumps
+- On every SKIPPED guard rejection in O2/O3 (rate-limited)
+
+All 950-22 runtime-gating guards (en7523_allow_ext_preamble=0 default,
+0600 perms, lifecycle_lock, scu-ctrl0-gated rejection) and R10 optical
+safety protections remain strictly unchanged.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -252,6 +252,27 @@
+ 
+ static bool airoha_xpon_phy_fw_ready(struct airoha_xpon_phy *priv);
+ 
++struct airoha_xpon_phy_scu_diag {
++	u32 ctrl0;
++	u32 ctrl1;
++	u32 ssr3;
++	bool scu_valid;
++	bool fw_ready;
++};
++
++static void airoha_xpon_phy_sample_scu_diag(struct airoha_xpon_phy *priv,
++					    struct airoha_xpon_phy_scu_diag *d)
++{
++	memset(d, 0, sizeof(*d));
++	if (priv->initialized && READ_ONCE(priv->powered))
++		d->fw_ready = airoha_xpon_phy_fw_ready(priv);
++	if (priv->scu &&
++	    !regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &d->ctrl0) &&
++	    !regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &d->ctrl1) &&
++	    !regmap_read(priv->scu, EN7523_SCU_SSR3, &d->ssr3))
++		d->scu_valid = true;
++}
++
+ /*
+  * Caller MUST hold priv->lifecycle_lock.
+  * Verifies all EN7523 prerequisites (runtime opt-in, PHY initialized & powered
+@@ -260,19 +281,19 @@
+  */
+ static bool airoha_xpon_phy_ext_preamble_allowed_locked(
+ 	struct airoha_xpon_phy *priv, const char **reason,
+-	u32 *ctrl0_out, u32 *ctrl1_out, u32 *ssr3_out)
+-{
+-	u32 ctrl0 = 0, ctrl1 = 0, ssr3 = 0;
+-
+-	if (ctrl0_out)
+-		*ctrl0_out = 0;
+-	if (ctrl1_out)
+-		*ctrl1_out = 0;
+-	if (ssr3_out)
+-		*ssr3_out = 0;
+-
+-	if (!priv->soc->no_ext_preamble_reg)
++	struct airoha_xpon_phy_scu_diag *diag_out)
++{
++	struct airoha_xpon_phy_scu_diag d;
++
++	if (!priv->soc->no_ext_preamble_reg) {
++		if (diag_out)
++			memset(diag_out, 0, sizeof(*diag_out));
+ 		return true;
++	}
++
++	airoha_xpon_phy_sample_scu_diag(priv, &d);
++	if (diag_out)
++		*diag_out = d;
+ 
+ 	if (!READ_ONCE(en7523_allow_ext_preamble)) {
+ 		*reason = "param-disabled";
+@@ -285,37 +306,27 @@
+ 		return false;
+ 	}
+ 
+-	if (!airoha_xpon_phy_fw_ready(priv)) {
++	if (!d.fw_ready) {
+ 		*reason = "fw-not-ready";
+ 		return false;
+ 	}
+ 
+-	if (!priv->scu ||
+-	    regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &ctrl0) ||
+-	    regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &ctrl1) ||
+-	    regmap_read(priv->scu, EN7523_SCU_SSR3, &ssr3)) {
++	if (!d.scu_valid) {
+ 		*reason = "scu-read-failed";
+ 		return false;
+ 	}
+ 
+-	if (ctrl0_out)
+-		*ctrl0_out = ctrl0;
+-	if (ctrl1_out)
+-		*ctrl1_out = ctrl1;
+-	if (ssr3_out)
+-		*ssr3_out = ssr3;
+-
+-	if (ctrl0 & ECONET_SCU_PHY_CTRL0_DIS) {
++	if (d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS) {
+ 		*reason = "scu-ctrl0-gated";
+ 		return false;
+ 	}
+ 
+-	if (ctrl1 & ECONET_SCU_PHY_CTRL1_DIS) {
++	if (d.ctrl1 & ECONET_SCU_PHY_CTRL1_DIS) {
+ 		*reason = "scu-ctrl1-gated";
+ 		return false;
+ 	}
+ 
+-	if ((ssr3 & EN7523_SCU_SSR3_PON_MODE) != EN7523_SCU_SSR3_PON_GPON) {
++	if ((d.ssr3 & EN7523_SCU_SSR3_PON_MODE) != EN7523_SCU_SSR3_PON_GPON) {
+ 		*reason = "scu-ssr3-not-gpon";
+ 		return false;
+ 	}
+@@ -326,27 +337,32 @@
+ 
+ static bool airoha_xpon_phy_write_ext_preamble_locked(
+ 	struct airoha_xpon_phy *priv, u32 mask, u32 val,
+-	u32 *readback_out, const char **reason_out)
+-{
+-	u32 ctrl0 = 0, ctrl1 = 0, ssr3 = 0, rb;
++	u32 *readback_out, const char **reason_out,
++	struct airoha_xpon_phy_scu_diag *diag_out)
++{
++	struct airoha_xpon_phy_scu_diag d;
+ 	const char *reason = "ok";
++	u32 rb;
+ 	bool first_en7523;
+ 
+-	if (!airoha_xpon_phy_ext_preamble_allowed_locked(priv, &reason,
+-							 &ctrl0, &ctrl1, &ssr3)) {
++	if (!airoha_xpon_phy_ext_preamble_allowed_locked(priv, &reason, &d)) {
++		if (diag_out)
++			*diag_out = d;
+ 		if (reason_out)
+ 			*reason_out = reason;
+ 		if (readback_out)
+ 			*readback_out = 0;
+ 		return false;
+ 	}
++	if (diag_out)
++		*diag_out = d;
+ 
+ 	first_en7523 = priv->soc->no_ext_preamble_reg &&
+ 		       !priv->ext_preamble_mmio_verified;
+ 	if (first_en7523) {
+ 		dev_info(priv->dev,
+ 			 "EN7523: attempting first GPON 0x0408 MMIO write (mask=%#010x val=%#010x fw_ready=1 scu_ctrl0=%#010x scu_ctrl1=%#010x ssr3=%#010x)\n",
+-			 mask, val, ctrl0, ctrl1, ssr3);
++			 mask, val, d.ctrl0, d.ctrl1, d.ssr3);
+ 		mb();
+ 	}
+ 
+@@ -370,12 +386,12 @@
+ static bool airoha_xpon_phy_read_ext_preamble_locked(
+ 	struct airoha_xpon_phy *priv, u32 *val_out, const char **reason_out)
+ {
+-	u32 ctrl0 = 0, ctrl1 = 0, ssr3 = 0, rb;
++	struct airoha_xpon_phy_scu_diag d;
+ 	const char *reason = "ok";
++	u32 rb;
+ 	bool first_en7523;
+ 
+-	if (!airoha_xpon_phy_ext_preamble_allowed_locked(priv, &reason,
+-							 &ctrl0, &ctrl1, &ssr3)) {
++	if (!airoha_xpon_phy_ext_preamble_allowed_locked(priv, &reason, &d)) {
+ 		if (val_out)
+ 			*val_out = 0;
+ 		if (reason_out)
+@@ -388,7 +404,7 @@
+ 	if (first_en7523) {
+ 		dev_info(priv->dev,
+ 			 "EN7523: attempting first GPON 0x0408 MMIO read (fw_ready=1 scu_ctrl0=%#010x scu_ctrl1=%#010x ssr3=%#010x)\n",
+-			 ctrl0, ctrl1, ssr3);
++			 d.ctrl0, d.ctrl1, d.ssr3);
+ 		mb();
+ 	}
+ 
+@@ -684,6 +700,7 @@
+ 					       u8 o3_o4_preamble,
+ 					       u8 o5_preamble)
+ {
++	struct airoha_xpon_phy_scu_diag diag;
+ 	struct airoha_xpon_phy *priv;
+ 	const char *reason = "ok";
+ 	u32 mask, val, regval = 0;
+@@ -704,7 +721,8 @@
+ 
+ 	mutex_lock(&priv->lifecycle_lock);
+ 	programmed = airoha_xpon_phy_write_ext_preamble_locked(priv, mask, val,
+-							       &regval, &reason);
++							       &regval, &reason,
++							       &diag);
+ 	mutex_unlock(&priv->lifecycle_lock);
+ 
+ 	if (programmed)
+@@ -712,10 +730,12 @@
+ 			 "GPON PHY extended preamble PROGRAMMED: O3/O4=%u O5=%u reg=%#010x\n",
+ 			 o3_o4_preamble, o5_preamble, regval);
+ 	else
+-		dev_info(priv->dev,
+-			 "GPON PHY extended preamble SKIPPED: O3/O4=%u O5=%u (en7523_allow=%u reason=%s)\n",
++		dev_info_ratelimited(priv->dev,
++			 "GPON PHY extended preamble SKIPPED: O3/O4=%u O5=%u (en7523_allow=%u reason=%s scu_ok=%u ctrl0=%#010x ctrl1=%#010x ssr3=%#010x fw=%u)\n",
+ 			 o3_o4_preamble, o5_preamble,
+-			 READ_ONCE(en7523_allow_ext_preamble), reason);
++			 READ_ONCE(en7523_allow_ext_preamble), reason,
++			 diag.scu_valid, diag.ctrl0, diag.ctrl1, diag.ssr3,
++			 diag.fw_ready);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(airoha_xpon_phy_set_gpon_extended_preamble);
+@@ -778,13 +798,15 @@
+ 	}
+ 
+ 	{
++		struct airoha_xpon_phy_scu_diag diag;
+ 		const char *reason = "ok";
+ 		u32 regval = 0;
+ 		bool programmed;
+ 
+ 		mutex_lock(&priv->lifecycle_lock);
+ 		programmed = airoha_xpon_phy_write_ext_preamble_locked(priv, mask, val,
+-								       &regval, &reason);
++								       &regval, &reason,
++								       &diag);
+ 		mutex_unlock(&priv->lifecycle_lock);
+ 
+ 		if (programmed)
+@@ -792,9 +814,11 @@
+ 				 "GPON PHY operational state=%u PROGRAMMED: reg=%#010x\n",
+ 				 state, regval);
+ 		else
+-			dev_info(priv->dev,
+-				 "GPON PHY operational state=%u SKIPPED (en7523_allow=%u reason=%s)\n",
+-				 state, READ_ONCE(en7523_allow_ext_preamble), reason);
++			dev_info_ratelimited(priv->dev,
++				 "GPON PHY operational state=%u SKIPPED (en7523_allow=%u reason=%s scu_ok=%u ctrl0=%#010x ctrl1=%#010x ssr3=%#010x fw=%u)\n",
++				 state, READ_ONCE(en7523_allow_ext_preamble), reason,
++				 diag.scu_valid, diag.ctrl0, diag.ctrl1, diag.ssr3,
++				 diag.fw_ready);
+ 	}
+ 	return 0;
+ }
+@@ -845,6 +869,18 @@
+ 			 airoha_xpon_phy_read(priv, XPON_SERDES_BEN_CTRL),
+ 			 airoha_xpon_phy_read(priv, XPON_PMA_INT_STATUS),
+ 			 airoha_xpon_phy_read(priv, XPON_PMA_INT_ENABLE));
++
++	if (priv->soc->no_ext_preamble_reg && priv->scu) {
++		struct airoha_xpon_phy_scu_diag d;
++
++		airoha_xpon_phy_sample_scu_diag(priv, &d);
++		dev_info_ratelimited(priv->dev,
++			 "EN7523 SCU (%s): scu_ok=%u ctrl0=%#010x(bit10=%u) ctrl1=%#010x(bit2=%u) ssr3=%#010x fw=%u\n",
++			 stage, d.scu_valid, d.ctrl0,
++			 !!(d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS),
++			 d.ctrl1, !!(d.ctrl1 & ECONET_SCU_PHY_CTRL1_DIS),
++			 d.ssr3, d.fw_ready);
++	}
+ }
+ 
+ static void
+@@ -1073,10 +1109,20 @@
+ static int airoha_en7523_xpon_phy_configure(struct airoha_xpon_phy *priv)
+ {
+ 	bool is_gpon = priv->submode == AIROHA_XPON_PHY_SUBMODE_GPON;
++	u32 pre_c0 = 0, pre_c1 = 0, pre_ssr3 = 0, pre_iomux = 0;
++	u32 clr_c0 = 0, clr_c1 = 0;
++	u32 iom_c0 = 0, iom_c1 = 0, post_iomux = 0;
++	u32 pma_c0 = 0, pma_c1 = 0, pma_ssr3 = 0;
+ 	u32 mode;
+ 	int ret;
+ 
+ 	mode = is_gpon ? EN7523_SCU_WAN_MODE_GPON : EN7523_SCU_WAN_MODE_EPON;
++
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &pre_c0);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &pre_c1);
++	regmap_read(priv->scu, EN7523_SCU_SSR3, &pre_ssr3);
++	if (priv->chip_scu)
++		regmap_read(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3, &pre_iomux);
+ 
+ 	/* Ensure PON SerDes MUX is in GPON/xPON mode (SSR3[14:13] = 0), not SGMII. */
+ 	ret = regmap_update_bits(priv->scu, EN7523_SCU_SSR3,
+@@ -1108,6 +1154,9 @@
+ 	if (ret)
+ 		return dev_err_probe(priv->dev, ret,
+ 				     "failed to clear EN7523 SCU PHY_CTRL0\n");
++
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &clr_c0);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &clr_c1);
+ 
+ 	/*
+ 	 * IOMUX_CTRL_3 (0x218) lives in NP-SCU (0x1fa20000), NOT SCU (0x1fb00000).
+@@ -1119,7 +1168,11 @@
+ 		if (ret)
+ 			return dev_err_probe(priv->dev, ret,
+ 					     "failed to enable NP-SCU PON IOMUX\n");
+-	}
++		regmap_read(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3, &post_iomux);
++	}
++
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &iom_c0);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &iom_c1);
+ 
+ 	/*
+ 	 * Run the exact stock GW040-NS Mode_Config_7523() + pon_phy_scu_reset_init()
+@@ -1127,7 +1180,21 @@
+ 	 * LCPLL/NCPO/K-band writes: stock GW040-NS clears CTRL0[28] (0x60000000)
+ 	 * and never touches 0x4128/0x4130/0x4134/0x4148/0x4614..0x4620 during init.
+ 	 */
+-	return airoha_xpon_phy_configure_integrated_pma(priv);
++	ret = airoha_xpon_phy_configure_integrated_pma(priv);
++
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL0, &pma_c0);
++	regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &pma_c1);
++	regmap_read(priv->scu, EN7523_SCU_SSR3, &pma_ssr3);
++
++	dev_info_ratelimited(priv->dev,
++		"EN7523 SCU configure: pre(c0=%#010x c1=%#010x ssr3=%#010x iomux=%#010x) post_clr(c0=%#010x c1=%#010x) post_iomux(c0=%#010x c1=%#010x iomux=%#010x) post_pma(c0=%#010x c1=%#010x ssr3=%#010x fw=%u ret=%d)\n",
++		pre_c0, pre_c1, pre_ssr3, pre_iomux,
++		clr_c0, clr_c1,
++		iom_c0, iom_c1, post_iomux,
++		pma_c0, pma_c1, pma_ssr3,
++		airoha_xpon_phy_fw_ready(priv), ret);
++
++	return ret;
+ }
+ 
+ static void

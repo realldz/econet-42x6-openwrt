@@ -1,0 +1,27 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] mtd: nand: bbt: clear the old status of entries that cross a word
+
+The three status bits of a block can start in the last two bits of a word. The
+mask for the first word is then GENMASK(32 or 33, offs) on a 32-bit machine: a
+negative shift, zero in practice. The old status stays and is ORed with the
+new one. A good block (1) marked as worn (2) reads back as reserved (3), which
+nanddev_isbad() takes for good until the next boot. This concerns 64 of the 1024
+blocks of a 128 MiB chip.
+
+Found with UBSAN:
+ shift-out-of-bounds in drivers/mtd/nand/bbt.c:116:13
+ shift exponent 4294967295 is too large for 32-bit type 'long unsigned int'
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/mtd/nand/bbt.c
++++ b/drivers/mtd/nand/bbt.c
+@@ -113,7 +113,7 @@
+ 	if (entry >= nanddev_neraseblocks(nand))
+ 		return -ERANGE;
+ 
+-	pos[0] &= ~GENMASK(offs + bits_per_block - 1, offs);
++	pos[0] &= ~(GENMASK(bits_per_block - 1, 0) << offs);
+ 	pos[0] |= val << offs;
+ 
+ 	if (bits_per_block + offs > BITS_PER_LONG) {

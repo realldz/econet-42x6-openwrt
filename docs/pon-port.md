@@ -694,8 +694,10 @@ build applies by itself, plus the xPON-only patches in
 `openwrt/pon/buildroot-patches/0007-*`, which `--with-pon` applies.
 
 No `CONFIG_XPON*` or `CONFIG_OPTICAL_FRONTEND` symbol is part of the default
-series. Sixteen patches live in `openwrt/pon/patches-6.18/` and need
-`scripts/apply-overlay.sh --with-pon`, together with the community sources:
+series. The patches in `openwrt/pon/patches-6.18/` (sixteen when this was written; section 22
+has the current series) need
+`scripts/apply-overlay.sh --with-pon`, together with the community sources
+(which `openwrt/pon/files/` carries by now):
 
 * `930-60` and `950-01`..`950-08` modify `net/xpon/**`, `airoha_xpon.[ch]`,
   `phy-airoha-xpon.c` and `airoha_gpon_omci.c`, which this repository does not
@@ -814,21 +816,29 @@ MACs are provisioned on the device and never committed here.
 
 ## 18. Safe bring-up: guards that keep every boot alive
 
+*Since `970-30` the switch below is gone: `/etc/init.d/gpon` and its `listen` mode
+take its place, see [gpon-bringup.md](gpon-bringup.md).*
+
 PON bring-up on this SoC can stall the bus with no timeout -- no console, no
 LAN, only a power cycle recovers. Three guards keep experiments survivable,
 all `[hardware]`:
 
-* **`xpon_stop_before_ploam`** (`950-05`): module parameter, default 1
-  (safe). Every boot completes normally even after a hung experiment; flip it
-  at runtime (`echo 0 > .../parameters/xpon_stop_before_ploam`, reload the
-  module) to run one experiment without reflashing.
-* **Undecoded-register guards** (`950-02`, `950-03`): `0x0408`
-  (`XPON_GPON_EXT_PREAMBLE`) is not decoded on EN7523 -- *any* access, read
-  or write, takes the SoC down, which is why booting with fibre connected
-  hung while a dark boot survived. Writes are skipped, reads return 0. The
-  TX FEC status registers (`0x021c`/`0x040c`) sit in the same undecoded block
-  and report `-EOPNOTSUPP` instead; that path is reached from OMCI telemetry,
-  which is why opening the LuCI OMCI page used to hang the board.
+* **`xpon_stop_before_ploam`** (`950-05`): module parameter (historical
+  comment inside `950-05` said default 1, while the code in this series sets
+  `xpon_stop_before_ploam = false` / `0`, later replaced by
+  `gpon_listen_only=1` in `970-30`).
+* **Register guards** (`950-02`, `950-03`, updated by `950-22`, `970-46`,
+  `970-47`): **correction** -- both stock vGP-42X6V1 and GW040-NS drivers
+  decode `0x021c`, `0x0408`, `0x040c`, and `0x05e0` (12 references each). An
+  earlier access to `0x0408`/`0x040c` hung the SoC because preconditions were
+  not satisfied (state-dependent bus stall). On GW040-NS silicon, `0x0408`
+  works after `PHY_READY` + `FW_READY` + `CTRL1=0` + `SSR3=GPON` + `IOMUX3=PON`
+  and is required for O5 when the OLT sends `Extended_Burst_Length`. On
+  vGP-42X6V1, `0x0408` stays off by default (`en7523_allow_ext_preamble=0`),
+  re-checks `PHY_READY`/`FW_READY` immediately before access (`970-47`), and
+  remains `UNKNOWN` on silicon until tested with `gpon-test register`. The FEC
+  status registers (`0x021c`/`0x040c`) remain guarded (`-EOPNOTSUPP`) pending
+  silicon verification.
 * **Disable-path breadcrumbs** (`950-07`) plus a `restart_work` guard
   (`950-06`): timestamped markers through `gpon_disable()` that exonerated
   the teardown path during the hang hunt (section 19).
@@ -838,14 +848,16 @@ all `[hardware]`:
 With light on the fibre for the first time: RX power around -24 dBm at the
 BOSA, temperature/voltage readings sane, laser dark as designed. But booting
 with the fibre connected hung with no console output, while a dark boot
-survived -- the same signature as the `0x0408` stall, in a new place:
-`XPON_TRANS_STATUS` lives in the same undecoded `0x040x` block and is read
-from the LOS path once the PHY locks to downstream.
+survived. **Correction:** `XPON_TRANS_STATUS` is at **`0x05e0`**, not inside
+the `0x040x` block, and both stock vGP-42X6V1 and GW040-NS drivers read it
+(`phy_los_status()`). Stock vGP also inverts bit 0 between
+`phy_los_status()` and `los_status_read_proc()`.
 
 Patch `950-08` derives LOS from `XPON_PHYSTA1_READY` instead (`sta1`
-`0x01180000` with light vs `0x01080000` without -- the READY bit already
-encodes "downstream usable") and never touches the stalling block. Image
-`img61` (sha256 `e0eafe39b21a39407ead52e1cb8e6abd2926b4e04ec3d0c1b50c97b40f6824fc`)
+`0x01180000`/`0x02180000` with light vs `0x01080000` without -- the READY bit
+already encodes "downstream usable") and keeps `0x05e0` bypassed on EN7523
+until its safe-access preconditions and polarity are verified on vGP-42X6V1
+silicon. Image `img61` (sha256 `e0eafe39b21a39407ead52e1cb8e6abd2926b4e04ec3d0c1b50c97b40f6824fc`)
 **boots with the fibre connected**: `xPON PHY ready (ready=1 los=0)`, `GPON
 probe complete`, SSH answers, and with the safe default lifted the FSM runs
 `O1-initial -> O2-standby` (`state = discovery`) `[hardware]`.
@@ -872,6 +884,8 @@ Either answer fits in one guarded patch following the `950-03`/`950-07`/
 
 ## 21. What remains (the honest list)
 
+*As of 2026-10-12. Section 22 is newer.*
+
 1. The `GPON_DBG_RX_GTC_CNT` read (section 19) -- one guarded patch, decides
    IRQ routing vs RX arming.
 2. Downstream lock and the O2->O5 path -- needs a live OLT; no public source
@@ -879,3 +893,60 @@ Either answer fits in one guarded patch following the `950-03`/`950-07`/
 3. OMCI MIB round-trip and OLT acceptance -- the M4 acceptance test, unchanged.
 4. Laser safety stays: bring-up dark (fibre unplugged) until the link is
    understood; GPIO16 polarity still unconfirmed.
+
+## 22. After the vendor firmware was read (2026-12)
+
+The vendor `xpon.ko` and `phy.ko` of this board were run function by function in an
+emulator, on made-up register contents, and every register write was recorded. No
+vendor code is used here; what follows are register facts.
+
+**Why the board stayed in O2.** Four differences between the state in section 19 and
+the vendor bring-up, most likely first. None is confirmed as the reason on hardware:
+
+1. `SSR3` (`0x1fb00094`) bits 14:13 were not 0, so the lanes did not belong to the PON
+   block. A board started with preview 2 reads `0xe0002820` there before the driver
+   runs, that is 1 (USXGMII), and `0xe0000820` after. The device tree no longer attaches the PCS
+   and the MAC driver selects GPON.
+2. The reset of the PHY was pulsed after its configuration.
+3. The PMA setup is per board. The vendor firmware of the vGP-42X6V1 programs the
+   oscillators; that of the GW040-NS does not, and the GW040-NS does not lock when
+   it is done anyway.
+4. The PON pads are routed in the NP-SCU (`0x1fa20218`), not in the SCU. The vendor
+   driver also clears `0x1fb0092c` bit 2 and `0x1fb00860` bit 10. On this board the first
+   is 0 already, and the second address reads `0xdeadbeef`: there is no register, the
+   value means nothing (same on the GW040-NS).
+
+**PHY registers after the vendor bring-up in GPON mode** (offsets in `0x1faf0000`),
+for step S3 of [gpon-bringup.md](gpon-bringup.md):
+
+| Register | 25 MHz crystal | 40 MHz crystal |
+|---|---|---|
+| `0x4130`, `0x4148` | `0x63886595` | `0x3e353f7c` |
+| `0x412c` | bit 0 = 1, bits 11:8 = 2 | same |
+| `0x4100` | bits 28, 29, 30 = 1 | same |
+| `0x4200` | bit 0 = 1, bit 24 = 0 | same |
+| `0x4128` | unchanged | `0x304` |
+| `0x3010`, `0x4618` | unchanged | `0x001000f0`, `0x20` |
+| `0x01f8`, `0x0138` | `0x02`, `0x14f` | same |
+| `0x0130` | bits 20:18 = 6 when the receiver is locked | same |
+
+The crystal is bit 19 of `0x1fa20254`: 1 for 25 MHz, 0 for 40 MHz. At 40 MHz the
+driver also searches the VCO band, as the vendor does.
+
+**Interrupts.** PHY: GIC SPI 43, status `0x05f8`, enable `0x05f0`, clear `0x05f4`;
+bit 0 LOS, 1 LOF, 5 ready, 6 illegal signal. MAC: SPI 42. Dying gasp: SPI 34, and it
+has to be acknowledged in bit 16 of `0x1fb00084`, otherwise it fires for ever.
+
+**Loss of the light.** The vendor stays in O2 to O4 on LOF alone; G.984.3 returns to
+O1 on both LOS and LOF, and so does this driver.
+
+**`0x021c`.** The other EN7523 board reads this register at every status dump and
+runs, so it does not hang the bus there. This driver leaves it alone all the same:
+nothing needs it.
+
+**Optical chip.** The bring-up of the EN7571 by the vendor driver and by this one was recorded
+against the same made-up chip and compared write by write. On the receive side both leave the
+same values (gain, LOS thresholds, APD enable and soft start) and use the same order; the APD
+code differs by 2 steps at most between -60 and 110 degC. Two differences are meant: here the
+transmit loop stays stopped, and the vendor does not watch for a chip that lost its settings
+either (`970-48`).

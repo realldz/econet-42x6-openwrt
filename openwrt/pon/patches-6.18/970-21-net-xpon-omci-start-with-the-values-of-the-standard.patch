@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:40:26 +0700
+Subject: [PATCH] net: xpon: omci: start with the values of the standard
+
+ANI-G was all zeros: no status reports, no T-CONT, a signal degrade threshold
+of 0. Fill it in, along with the frame size of the Ethernet ports and the port
+number of the VEIP, and create OLT-G, without which an OLT cannot introduce
+itself and the automatic OLT profile has nothing to go by.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ net/xpon/omci/agent.c | 38 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/net/xpon/omci/agent.c b/net/xpon/omci/agent.c
+index b788168..40123dd 100644
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -170,6 +170,13 @@ static bool omci_agent_result_can_be_faked(u8 result)
+ #define OMCI_GPON_UNIT_TYPE		248
+ #define OMCI_EQUIPMENT_ENTITY_ID(_slot)	(0x0100 | (_slot))
+ #define OMCI_UNI_ENTITY_ID(_slot, _port)	(((_slot) << 8) | (_port))
++#define OMCI_GEM_BLOCK_LENGTH		48
++#define OMCI_ETHERNET_MAX_FRAME		1518
++#define OMCI_ANI_G_RESPONSE_TIME_NS	35000
++#define OMCI_ANI_G_SF_DEFAULT		5
++#define OMCI_ANI_G_SD_DEFAULT		9
++#define OMCI_ANI_G_RX_OWN_POLICY	0xff
++#define OMCI_ANI_G_TX_OWN_POLICY	0x81
+ #define OMCI_ANI_G_RX_LEVEL_MASK	0x0040
+ #define OMCI_ANI_G_TX_LEVEL_MASK	0x0004
+ #define OMCI_ANI_G_OPTICAL_LEVEL_MASK	(OMCI_ANI_G_RX_LEVEL_MASK | \
+@@ -1277,6 +1284,23 @@ static void omci_uni_g_default_data(u8 data[OMCI_MAX_ATTR_DATA])
+ 	data[3] = 2;
+ }
+ 
++static void omci_ani_g_default_data(const struct omci_ani_topology *topology,
++				    u8 data[OMCI_MAX_ATTR_DATA])
++{
++	memset(data, 0, OMCI_MAX_ATTR_DATA);
++	data[0] = 1; /* Status reports are supported. */
++	put_unaligned_be16(topology->tcont_count, data + 1);
++	put_unaligned_be16(OMCI_GEM_BLOCK_LENGTH, data + 3);
++	data[7] = OMCI_ANI_G_SF_DEFAULT;
++	data[8] = OMCI_ANI_G_SD_DEFAULT;
++	put_unaligned_be16(OMCI_ANI_G_RESPONSE_TIME_NS, data + 15);
++	/* All power thresholds by the policy of the ONU. */
++	data[13] = OMCI_ANI_G_RX_OWN_POLICY;
++	data[14] = OMCI_ANI_G_RX_OWN_POLICY;
++	data[19] = OMCI_ANI_G_TX_OWN_POLICY;
++	data[20] = OMCI_ANI_G_TX_OWN_POLICY;
++}
++
+ static int omci_agent_populate_defaults(struct omci_device *odev)
+ {
+ 	struct omci_agent *agent = &odev->agent;
+@@ -1334,6 +1358,11 @@ static int omci_agent_populate_defaults(struct omci_device *odev)
+ 	if (ret)
+ 		return ret;
+ 	memset(data, 0, sizeof(data));
++	ret = omci_mib_add_default(agent, OMCI_CLASS_OLT_G, 0, data,
++				   sizeof(data));
++	if (ret)
++		return ret;
++	omci_ani_g_default_data(&topology, data);
+ 	ret = omci_mib_add_default(agent, OMCI_CLASS_ANI_G,
+ 				   OMCI_ANI_G_ENTITY_ID, data,
+ 				   sizeof(data));
+@@ -1345,6 +1374,7 @@ static int omci_agent_populate_defaults(struct omci_device *odev)
+ 
+ 		memset(data, 0, sizeof(data));
+ 		data[4] = 0; /* Administrative state unlocked. */
++		put_unaligned_be16(OMCI_ETHERNET_MAX_FRAME, data + 7);
+ 		ret = omci_mib_add_default(agent, OMCI_CLASS_PPTP_ETHERNET_UNI,
+ 					   entity_id, data, sizeof(data));
+ 		if (ret)
+@@ -1360,6 +1390,7 @@ static int omci_agent_populate_defaults(struct omci_device *odev)
+ 
+ 	memset(data, 0, sizeof(data));
+ 	data[0] = 0; /* Administrative state unlocked. */
++	put_unaligned_be16(0xffff, data + 29); /* No assigned port. */
+ 	ret = omci_mib_add_default(agent, OMCI_CLASS_VEIP,
+ 				   OMCI_UNI_ENTITY_ID(OMCI_VEIP_SLOT, 1), data,
+ 				   sizeof(data));
+@@ -1374,7 +1405,7 @@ static int omci_agent_populate_defaults(struct omci_device *odev)
+ 
+ 	/* Also seed Slot 6 VEIP (0x0601) for compatibility with Alcatel-Lucent / EcoNet OLT profiles */
+ 	memset(data, 0, sizeof(data));
+-	data[0] = 0;
++	put_unaligned_be16(0xffff, data + 29);
+ 	ret = omci_mib_add_default(agent, OMCI_CLASS_VEIP,
+ 				   OMCI_UNI_ENTITY_ID(6, 1), data,
+ 				   sizeof(data));
+@@ -4965,6 +4996,9 @@ int omci_agent_mib_set(struct omci_device *odev,
+ 					  local->data + 8);
+ 
+ 	ret = omci_mib_store_locked(agent, local);
++	if (ret)
++		goto unlock;
++	ret = omci_mib_create_children_locked(agent, local);
+ 	if (ret)
+ 		goto unlock;
+ 	stored = omci_mib_lookup(agent, local->class_id, local->entity_id);
+@@ -4997,6 +5031,8 @@ int omci_agent_mib_delete(struct omci_device *odev, u16 class_id,
+ 		ret = -ENOENT;
+ 		goto unlock;
+ 	}
++	omci_mib_delete_children_locked(agent, class_id, entity_id);
++	omci_table_delete(agent, class_id, entity_id);
+ 	if (class_id == OMCI_CLASS_OLT_G)
+ 		ret = omci_agent_profile_refresh_locked(odev, NULL, NULL);
+ 	datapath = omci_agent_datapath_class(agent, class_id);

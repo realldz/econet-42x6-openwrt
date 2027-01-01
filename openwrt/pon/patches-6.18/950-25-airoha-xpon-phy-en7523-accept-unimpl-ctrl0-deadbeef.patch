@@ -1,0 +1,83 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] phy: airoha-xpon: handle EN7523 unimplemented 0x1fb00860 sentinel (0xdeadbeef) and enforce IOMUX_CTRL_3
+
+Live GW040-NS v1.0.13 hardware telemetry established that legacy GPIO_SSR
+(0x1fb00860) is unimplemented on EN7523 silicon and permanently reads back
+0xdeadbeef across pre-clear, post-clear, post-IOMUX, post-PMA, PHY ready,
+O2, and O3, while real EN7523 prerequisites are valid:
+- SCU PHY_CTRL1 (0x1fb0092c) = 0x00000000 (BIT(2) = 0)
+- SCU SSR3      (0x1fb000f0) = 0xe0000820 (GPON mode)
+- NP-SCU IOMUX3 (0x1fa20218) = 0x00000001 (PON enabled)
+- FW_READY                   = 1
+
+Update airoha_xpon_phy_ext_preamble_allowed_locked() to:
+- Recognize 0xdeadbeef as the EN7523 unimplemented sentinel on 0x1fb00860
+  (still rejecting any non-sentinel value with BIT(10) set).
+- Enforce NP-SCU IOMUX_CTRL_3 BIT(0) == 1 (reason=scu-iomux-not-pon).
+- Preserve en7523_allow_ext_preamble=false default, 0600 permissions,
+  lifecycle_lock, pre-MMIO/post-readback logging, SKIPPED vs PROGRAMMED,
+  zero persistent override, and all R10 optical safety protections.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/phy/airoha/phy-airoha-xpon.c
++++ b/drivers/phy/airoha/phy-airoha-xpon.c
+@@ -28,6 +28,7 @@
+ 
+ #define ECONET_SCU_PHY_CTRL0		0x860
+ #define ECONET_SCU_PHY_CTRL0_DIS	BIT(10)
++#define EN7523_SCU_UNIMPL_SENTINEL	0xdeadbeefU
+ #define ECONET_SCU_PHY_CTRL1		0x92c
+ #define ECONET_SCU_PHY_CTRL1_DIS	BIT(2)
+ 
+@@ -256,7 +257,9 @@
+ 	u32 ctrl0;
+ 	u32 ctrl1;
+ 	u32 ssr3;
++	u32 iomux3;
+ 	bool scu_valid;
++	bool iomux_valid;
+ 	bool fw_ready;
+ };
+ 
+@@ -271,6 +274,9 @@
+ 	    !regmap_read(priv->scu, ECONET_SCU_PHY_CTRL1, &d->ctrl1) &&
+ 	    !regmap_read(priv->scu, EN7523_SCU_SSR3, &d->ssr3))
+ 		d->scu_valid = true;
++	if (priv->chip_scu &&
++	    !regmap_read(priv->chip_scu, EN7523_SCU_IOMUX_CTRL_3, &d->iomux3))
++		d->iomux_valid = true;
+ }
+ 
+ /*
+@@ -316,7 +322,16 @@
+ 		return false;
+ 	}
+ 
+-	if (d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS) {
++	/*
++	 * Live GW040-NS v1.0.13 hardware telemetry proved legacy GPIO_SSR
++	 * (0x1fb00860) is unimplemented on EN7523 silicon and permanently
++	 * reads back 0xdeadbeef (whose bit 10 happens to be 1), while pinmux
++	 * moved to NP-SCU IOMUX_CTRL_3 (0x1fa20218). Accept the 0xdeadbeef
++	 * sentinel only when real EN7523 prerequisites (CTRL1, SSR3, IOMUX3,
++	 * FW_READY) are all verified; reject any non-sentinel value with BIT(10).
++	 */
++	if (d.ctrl0 != EN7523_SCU_UNIMPL_SENTINEL &&
++	    (d.ctrl0 & ECONET_SCU_PHY_CTRL0_DIS)) {
+ 		*reason = "scu-ctrl0-gated";
+ 		return false;
+ 	}
+@@ -328,6 +343,12 @@
+ 
+ 	if ((d.ssr3 & EN7523_SCU_SSR3_PON_MODE) != EN7523_SCU_SSR3_PON_GPON) {
+ 		*reason = "scu-ssr3-not-gpon";
++		return false;
++	}
++
++	if (priv->chip_scu &&
++	    (!d.iomux_valid || !(d.iomux3 & EN7523_SCU_IOMUX_PON_EN))) {
++		*reason = "scu-iomux-not-pon";
+ 		return false;
+ 	}
+ 

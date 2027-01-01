@@ -1,0 +1,284 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: xpon: fail-closed O7 optical gate and rapid Deactivate_ONU-ID holdoff
+
+Port AlphaWRT patch 0005 onto the EN7523 airoha-xpon stack and harden the
+identity gate to strict fail-closed (no 60-second timer escape):
+
+1. Expose OPTICAL_FRONTEND_STATE_F_CALIBRATED (and sysfs 'calibrated') from
+   airoha_lddla so xPON knows whether a valid factory BoB image was loaded.
+2. When GPON starts without a real provisioned serial (DT/NVMEM/userspace)
+   OR without valid BoB calibration (unless xpon_allow_uncalibrated=1 is set),
+   keep optical TX_DISABLE gated off and hold the PLOAM FSM in O7 indefinitely
+   until runtime provisioning applies a real identity and restarts GPON.
+3. If the OLT sends Deactivate_ONU-ID within 60 s of O5 twice in a row, hold
+   upstream dark in O7 for 60 s before restarting to prevent ranging storms.
+
+Based on 0005 of AlphaWRT (https://github.com/idiazraz/gn630v-alphawrt, GPL-2.0) by idiazraz.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/include/linux/optical_frontend.h
++++ b/include/linux/optical_frontend.h
+@@ -38,6 +38,7 @@
+ #define OPTICAL_FRONTEND_STATE_F_RX_LOS	BIT(2)
+ #define OPTICAL_FRONTEND_STATE_F_TX_FAULT	BIT(3)
+ #define OPTICAL_FRONTEND_STATE_F_TX_ENABLED	BIT(4)
++#define OPTICAL_FRONTEND_STATE_F_CALIBRATED	BIT(5)
+ 
+ #define OPTICAL_FRONTEND_ALARM_TX_LOW_POWER	BIT(0)
+ #define OPTICAL_FRONTEND_ALARM_TX_HIGH_POWER	BIT(1)
+@@ -115,6 +116,7 @@
+ 	bool rx_los;
+ 	bool tx_fault;
+ 	bool tx_enabled;
++	bool calibrated;
+ };
+ 
+ #define OPTICAL_FRONTEND_THRESHOLD_F_TEMPERATURE	BIT(0)
+--- a/drivers/net/optical/core.c
++++ b/drivers/net/optical/core.c
+@@ -180,6 +180,8 @@
+ OPTICAL_FRONTEND_STATE_ATTR(tx_fault, OPTICAL_FRONTEND_STATE_F_TX_FAULT, tx_fault);
+ OPTICAL_FRONTEND_STATE_ATTR(tx_enabled, OPTICAL_FRONTEND_STATE_F_TX_ENABLED,
+ 			    tx_enabled);
++OPTICAL_FRONTEND_STATE_ATTR(calibrated, OPTICAL_FRONTEND_STATE_F_CALIBRATED,
++			    calibrated);
+ 
+ static ssize_t alarms_show(struct device *dev, struct device_attribute *attr,
+ 			   char *buf)
+@@ -211,6 +213,7 @@
+ 	&dev_attr_rx_los.attr,
+ 	&dev_attr_tx_fault.attr,
+ 	&dev_attr_tx_enabled.attr,
++	&dev_attr_calibrated.attr,
+ 	&dev_attr_alarms.attr,
+ 	NULL,
+ };
+--- a/drivers/net/optical/airoha/airoha_lddla_core.c
++++ b/drivers/net/optical/airoha/airoha_lddla_core.c
+@@ -604,8 +604,10 @@
+ 	memset(state, 0, sizeof(*state));
+ 	state->present = true;
+ 	state->ready = true;
++	state->calibrated = lddla->bob_valid;
+ 	state->valid = OPTICAL_FRONTEND_STATE_F_PRESENT |
+-		       OPTICAL_FRONTEND_STATE_F_READY;
++		       OPTICAL_FRONTEND_STATE_F_READY |
++		       OPTICAL_FRONTEND_STATE_F_CALIBRATED;
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/airoha/airoha_ploam.h
++++ b/drivers/net/ethernet/airoha/airoha_ploam.h
+@@ -143,6 +143,7 @@
+ 			const u8 passwd[10]);
+ void ploam_reset(struct ploam_priv *pp);
+ void ploam_start(struct ploam_priv *pp);
++void ploam_enter_hold_o7(struct ploam_priv *pp);
+ 
+ /* Downstream processing — call from the HW interrupt handler */
+ void ploam_handle_downstream(struct ploam_priv *pp,
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -656,6 +656,16 @@
+ 						  GPON_O2_STANDBY);
+ }
+ 
++/*
++ * Hold GPON upstream dark in O7 without setting the OLT-owned sticky
++ * emergency_state flag (used for fail-closed identity/calibration gating
++ * and rapid Deactivate_ONU-ID backoff; OLT Disable_SN still dominates).
++ */
++void ploam_enter_hold_o7(struct ploam_priv *pp)
++{
++	ploam_set_state(pp, GPON_O7_EMERGENCY_STOP);
++}
++
+ void ploam_handle_downstream(struct ploam_priv *pp,
+ 			     const struct ploam_msg *msg)
+ {
+--- a/drivers/net/ethernet/airoha/airoha_xpon.h
++++ b/drivers/net/ethernet/airoha/airoha_xpon.h
+@@ -343,6 +343,8 @@
+ #define GPON_TO2_MS		100
+ /* Restart delay after an OLT Deactivate_ONU-ID request. */
+ #define GPON_DEACTIVATE_RESTART_MS	500
++#define GPON_QUICK_DEACT_MS		60000
++#define GPON_DEACT_BACKOFF_MS		60000
+ /* Coalesce a net/omci apply batch into one complete MAC/PHY restart. */
+ #define GPON_CONFIG_RESTART_DEBOUNCE_MS	250
+ #define XPON_LINK_POLL_MS		250
+@@ -409,6 +411,10 @@
+ 	bool			mac_enabled;
+ 	/* O7 gated a transmitter that O2 does not gate again */
+ 	bool			gpon_o7_tx_off;
++	/* Fail-closed O7 hold: waiting for valid serial + BoB calibration */
++	bool			gpon_fail_closed;
++	unsigned long		o5_since;
++	u8			quick_deacts;
+ 	bool			phy_link_known;
+ 	bool			phy_link_up;
+ 	struct xpon_device	*xpon;
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -64,6 +64,35 @@
+ MODULE_PARM_DESC(xpon_stop_before_ploam,
+ 		 "stop GPON bring-up before ploam_start (default 0; set 1 for safe bring-up)");
+ 
++static bool xpon_allow_uncalibrated = false;
++module_param(xpon_allow_uncalibrated, bool, 0644);
++MODULE_PARM_DESC(xpon_allow_uncalibrated,
++		 "allow GPON TX without valid BoB calibration (default 0: fail-closed)");
++
++static bool gpon_check_tx_prereqs(struct xpon_priv *priv,
++				  bool *serial_ok, bool *cal_ok)
++{
++	struct optical_frontend_state st = {};
++	bool sn_ok, bob_ok;
++
++	sn_ok = priv->identity.serial_source != OMCI_CONFIG_SOURCE_UNSPEC &&
++		priv->identity.serial_source != OMCI_CONFIG_SOURCE_DEFAULT;
++	if (!priv->frontend || xpon_allow_uncalibrated) {
++		bob_ok = true;
++	} else if (optical_frontend_get_state(priv->frontend, &st) == 0 &&
++		   (st.valid & OPTICAL_FRONTEND_STATE_F_CALIBRATED)) {
++		bob_ok = st.calibrated;
++	} else {
++		bob_ok = false;
++	}
++
++	if (serial_ok)
++		*serial_ok = sn_ok;
++	if (cal_ok)
++		*cal_ok = bob_ok;
++	return sn_ok && bob_ok;
++}
++
+ /* Linux 6.18 replaced from_timer() with timer_container_of().
+  * Keep the driver buildable on older kernel trees as well.
+  */
+@@ -2363,6 +2392,7 @@
+ 	case GPON_O5_OPERATION:
+ 		/* Cancel TO1 and start periodic BER reporting only in O5. */
+ 		cancel_delayed_work(&priv->to1_work);
++		priv->o5_since = jiffies;
+ 		if (priv->ber_interval_ms)
+ 			mod_timer(&priv->ber_timer,
+ 				  jiffies +
+@@ -2410,6 +2440,23 @@
+ static void gpon_cb_deactivate(void *hw_priv)
+ {
+ 	struct xpon_priv *priv = hw_priv;
++	unsigned long delay = 0;
++
++	if (ploam_get_state(priv->ploam) == GPON_O5_OPERATION) {
++		if (time_before(jiffies, priv->o5_since +
++				msecs_to_jiffies(GPON_QUICK_DEACT_MS))) {
++			if (++priv->quick_deacts >= 2) {
++				priv->quick_deacts = 0;
++				dev_warn(priv->dev,
++					 "GPON deactivated twice right after O5; holding upstream dark in O7 for %u s\n",
++					 GPON_DEACT_BACKOFF_MS / 1000);
++				ploam_enter_hold_o7(priv->ploam);
++				delay = msecs_to_jiffies(GPON_DEACT_BACKOFF_MS);
++			}
++		} else {
++			priv->quick_deacts = 0;
++		}
++	}
+ 
+ 	/*
+ 	 * The callback runs while the ordered IRQ worker is processing the
+@@ -2418,7 +2465,7 @@
+ 	 */
+ 	if (READ_ONCE(priv->started) &&
+ 	    READ_ONCE(priv->optical_active))
+-		mod_delayed_work(priv->fsm_wq, &priv->restart_work, 0);
++		mod_delayed_work(priv->fsm_wq, &priv->restart_work, delay);
+ }
+ 
+ static const struct ploam_ops gpon_ploam_ops = {
+@@ -2510,30 +2557,43 @@
+ 	 * BEN remains under control of the digital xPON PHY and gates each
+ 	 * individual GPON burst.
+ 	 */
+-	if (priv->match_data->gpon_rearm_tx_on_overhead) {
+-		ret = airoha_xpon_tx_enable(priv, false);
+-		if (ret)
+-			goto err_stop_phy;
++	{
++		bool sn_ok = false, cal_ok = false;
++		bool tx_allowed = gpon_check_tx_prereqs(priv, &sn_ok, &cal_ok);
+ 
+-		if (priv->match_data->gpon_runtime_tgen) {
+-			/*
+-			 * Run TGEN only on SoCs which explicitly need the late
+-			 * calibration. Keep TX_DISABLE asserted so PRBS never
+-			 * reaches the optical line.
+-			 */
+-			ret = airoha_xpon_tx_timing_calibrate(priv);
++		WRITE_ONCE(priv->gpon_fail_closed, !tx_allowed);
++		if (!tx_allowed) {
++			ret = airoha_xpon_tx_enable(priv, false);
+ 			if (ret)
+ 				goto err_stop_phy;
+-		} else
+-			dev_info(priv->dev,
+-				 "preserving frontend-provisioned GPON TX timing\n");
+-	} else {
+-		ret = airoha_xpon_tx_enable(priv, true);
+-		if (ret)
+-			goto err_stop_phy;
+-		ret = airoha_xpon_tx_rearm(priv->dev, priv->frontend);
+-		if (ret)
+-			goto err_stop_phy;
++			dev_warn(priv->dev,
++				 "GPON fail-closed in O7 (TX dark): serial_ok=%u bob_cal_ok=%u (provision real GPON SN and valid BoB calibration to enable TX)\n",
++				 sn_ok, cal_ok);
++		} else if (priv->match_data->gpon_rearm_tx_on_overhead) {
++			ret = airoha_xpon_tx_enable(priv, false);
++			if (ret)
++				goto err_stop_phy;
++
++			if (priv->match_data->gpon_runtime_tgen) {
++				/*
++				 * Run TGEN only on SoCs which explicitly need the late
++				 * calibration. Keep TX_DISABLE asserted so PRBS never
++				 * reaches the optical line.
++				 */
++				ret = airoha_xpon_tx_timing_calibrate(priv);
++				if (ret)
++					goto err_stop_phy;
++			} else
++				dev_info(priv->dev,
++					 "preserving frontend-provisioned GPON TX timing\n");
++		} else {
++			ret = airoha_xpon_tx_enable(priv, true);
++			if (ret)
++				goto err_stop_phy;
++			ret = airoha_xpon_tx_rearm(priv->dev, priv->frontend);
++			if (ret)
++				goto err_stop_phy;
++		}
+ 	}
+ 
+ 	ret = gpon_prepare_hardware(priv);
+@@ -2592,11 +2652,14 @@
+ 		return 0;
+ 	}
+ 	/*
+-	 * The external TX interlock has already been released by the PHY
+-	 * power-on path.  GPON stays optically quiet in O2 because BEN is
+-	 * generated by the xPON hardware only for valid upstream grants.
++	 * Strict fail-closed gate: if serial or BoB calibration is missing,
++	 * hold the FSM in O7 with upstream TX dark indefinitely (no 60 s escape)
++	 * until runtime provisioning supplies valid identity and restarts GPON.
+ 	 */
+-	ploam_start(priv->ploam);
++	if (READ_ONCE(priv->gpon_fail_closed))
++		ploam_enter_hold_o7(priv->ploam);
++	else
++		ploam_start(priv->ploam);
+ 	WRITE_ONCE(priv->phy_link_known, false);
+ 	mod_delayed_work(priv->fsm_wq, &priv->phy_link_work, 0);
+ 

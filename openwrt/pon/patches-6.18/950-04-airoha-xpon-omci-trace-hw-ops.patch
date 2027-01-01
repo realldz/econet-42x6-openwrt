@@ -1,3 +1,7 @@
+Origin: realldz/econet-42x6-openwrt main (diagnostic trace patch)
+License: GPL-2.0-only
+Provenance-Note: Original author sign-off not present in source patch; no Signed-off-by fabricated.
+---
 diff -u -r a/drivers/net/ethernet/airoha/airoha_gpon_omci.c b/drivers/net/ethernet/airoha/airoha_gpon_omci.c
 --- a/drivers/net/ethernet/airoha/airoha_gpon_omci.c	2026-10-12 07:26:21.825676075 +0000
 +++ b/drivers/net/ethernet/airoha/airoha_gpon_omci.c	2026-10-12 07:26:21.894025025 +0000
@@ -68,10 +72,10 @@ diff -u -r a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/ai
  	ret = gpon_set_omci_tcont_hw(priv, entity_id, alloc_id, valid,
  				     &channel);
  	if (ret) {
-@@ -2018,6 +2023,7 @@
- 	struct xpon_priv *priv = hw_priv;
- 	int ret;
- 
+@@ -2028,6 +2033,7 @@
+ 	if (gem_port_id < GPON_MAX_GEM_ID &&
+ 	    test_bit(gem_port_id, priv->encrypted_gems))
+ 		encrypted = true;
 +	pr_info("M7-m trace: airoha_gpon_omci_hw_set_gem_port\n");
  	ret = gpon_set_gem_port_hw(priv, gem_port_id, valid, encrypted);
  	if (ret)

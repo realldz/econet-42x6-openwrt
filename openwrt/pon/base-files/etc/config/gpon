@@ -1,0 +1,10 @@
+config gpon 'main'
+	# off:    the PON port is not used
+	# listen: the receiver works, the laser stays off whatever the OLT says
+	# on:     register with the OLT
+	# Apply a change with /etc/init.d/gpon restart. Read docs/gpon-bringup.md
+	# before the first "on": nobody has measured the laser of this board yet.
+	option mode 'listen'
+	# With mode 'on', do what the OLT says about extended bursts. 0 leaves the
+	# register alone. See docs/gpon-bringup.md.
+	#option extended_burst '0'

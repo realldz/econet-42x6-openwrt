@@ -1,0 +1,46 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: ppe: look up flows under the RCU read lock
+
+rhashtable_lookup() needs the RCU read lock: flow_offload_mutex keeps the entry
+alive, but not the bucket table, which a resize frees after a grace period.
+Lockdep reports "suspicious rcu_dereference_check() usage" for every flow added.
+The mutex is held by all users of the entry, so rhashtable_lookup_fast() is
+enough.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -2280,8 +2280,8 @@
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
+ 
+-	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params))
++	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params))
+ 		return -EEXIST;
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+@@ -2573,8 +2573,8 @@
+ {
+ 	struct airoha_flow_table_entry *e;
+ 
+-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params);
++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params);
+ 	if (!e)
+ 		return -ENOENT;
+ 
+@@ -2589,8 +2589,8 @@
+ 	struct airoha_flow_table_entry *e;
+ 	u32 idle;
+ 
+-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params);
++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				   airoha_flow_table_params);
+ 	if (!e)
+ 		return -ENOENT;
+ 

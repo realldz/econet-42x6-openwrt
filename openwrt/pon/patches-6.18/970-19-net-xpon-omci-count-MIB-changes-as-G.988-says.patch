@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:39:07 +0700
+Subject: [PATCH] net: xpon: omci: count MIB changes as G.988 says
+
+The MIB data sync counter goes from 255 to 1. 0 is reserved for an ONU
+that is not provisioned. The agent wrapped to 0, so after 255 changes the
+OLT saw a different value, reset the MIB and provisioned the ONU again.
+
+A Set of the counter was ignored too. The OLT ends a resync that way and
+expects N + 1 afterwards.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ net/xpon/omci/agent.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/net/xpon/omci/agent.c b/net/xpon/omci/agent.c
+index 723e264..1965979 100644
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -708,9 +708,12 @@ static void omci_agent_set_mib_sync_locked(struct omci_agent *agent, u8 sync)
+ 		object->data[0] = sync;
+ }
+ 
++/* 0 means "not provisioned", so 255 is followed by 1 (G.988 I.1.2.2). */
+ static void omci_agent_increment_mib_sync_locked(struct omci_agent *agent)
+ {
+-	omci_agent_set_mib_sync_locked(agent, (u8)(agent->mib_sync + 1));
++	u8 sync = agent->mib_sync + 1;
++
++	omci_agent_set_mib_sync_locked(agent, sync ?: 1);
+ }
+ 
+ static int omci_mib_store_locked(struct omci_agent *agent,
+@@ -3259,6 +3262,10 @@ static u8 omci_agent_set_locked(struct omci_device *odev, u16 class_id,
+ 	if (ret)
+ 		goto rollback_parameter;
+ 
++	/* Setting the counter counts as a change itself: N becomes N + 1. */
++	if (class_id == OMCI_CLASS_ONU_DATA && mask & BIT(15))
++		agent->mib_sync = object->data[0];
++
+ 	/* Keep ONU-created instances across a subsequent MIB reset. */
+ 	if (!existed)
+ 		object->origin = OMCI_MIB_ORIGIN_OLT;

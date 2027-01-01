@@ -1,0 +1,96 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: R5 grow RX rings 0/4, EN7523 PPE offload mask, and OMCI ONU2-G space padding
+
+Port AlphaWRT R5 stability & throughput fixes onto the EN7523 OpenWrt 6.18 tree:
+
+- (0002) Grow QDMA RX ring 0 from 512 to 1024 descriptors (eliminates 6-9%
+  Gigabit GPON downstream drops) and RX ring 4 from 16 to 128 (prevents PPPoE
+  Discovery/LCP stalls under load).
+- (0004) Add runtime-tunable en7523_offload module parameter to airoha_ppe.c
+  (default BIT(0) = IPv4 TCP hardware NAT, keeping IPv6/L2B safely in software
+  flowtable unless enabled at runtime).
+- (0006) Space-pad the 20-byte ONU2-G Equipment ID attribute to match stock
+  ONUs audited byte-for-byte by OLTs.
+
+Based on 0002, 0004 and 0006 of AlphaWRT (https://github.com/idiazraz/gn630v-alphawrt, GPL-2.0) by idiazraz.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -45,11 +45,11 @@
+ 	(_n) == 6 ? 1024 : 	\
+ 	(_n) == 7 ? 4096 : 1024)
+ #define RX_DSCP_NUM(_n)		\
+-	((_n) == 0 ? 512 :	\
++	((_n) == 0 ? 1024 :	\
+ 	(_n) == 1 ? 1024 :	\
+ 	(_n) == 2 ? 128 :	\
+ 	(_n) == 3 ? 16 :	\
+-	(_n) == 4 ? 16 :	\
++	(_n) == 4 ? 128 :	\
+ 	(_n) == 5 ? 8 :		\
+ 	(_n) == 6 ? 8 :		\
+ 	(_n) == 7 ? 16 :	\
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -18,6 +18,19 @@
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
++/*
++ * EN7523 hardware PPE offload mask (runtime-writable):
++ *   bit 0 (1): IPv4 TCP  | bit 1 (2): IPv4 UDP
++ *   bit 2 (4): IPv6 TCP  | bit 3 (8): IPv6 UDP
++ *   bit 4 (16): L2 bridge (bridger / tc flower)
++ * Default 1 (IPv4 TCP, verified at Gigabit PPPoE line rate on EN7523);
++ * remaining flow kinds stay safely in the software flowtable.
++ */
++static unsigned int en7523_offload = BIT(0);
++module_param(en7523_offload, uint, 0644);
++MODULE_PARM_DESC(en7523_offload,
++		 "EN7523 PPE offload mask: 1 IPv4 TCP, 2 IPv4 UDP, 4 IPv6 TCP, 8 IPv6 UDP, 16 L2 bridge");
++
+ /* Serialize airoha_gdm_dev flags, QDMA pointer and PPE CPU port
+  * configuration.
+  */
+@@ -1699,6 +1712,20 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (airoha_is(eth, en7523)) {
++		bool ipv6 = addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS;
++
++		if (!addr_type) {
++			if (!(READ_ONCE(en7523_offload) & BIT(4)))
++				return -EOPNOTSUPP;
++		} else if ((!ipv6 && addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
++			   (l4proto != IPPROTO_TCP && l4proto != IPPROTO_UDP) ||
++			   !(READ_ONCE(en7523_offload) &
++			     BIT(ipv6 * 2 + (l4proto == IPPROTO_UDP)))) {
++			return -EOPNOTSUPP;
++		}
++	}
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IP)) {
+ 		struct flow_match_ip match;
+ 
+--- a/net/xpon/omci/agent.c
++++ b/net/xpon/omci/agent.c
+@@ -1459,10 +1459,14 @@
+ 
+ 	object = omci_mib_lookup(agent, OMCI_CLASS_ONU2_G, 0);
+ 	if (object) {
++		size_t eqid_len = strnlen(agent->config.equipment_id,
++					  sizeof(agent->config.equipment_id));
++
+ 		memset(object->data, 0, sizeof(object->data));
++		/* Space-pad the 20-byte ONU2-G Equipment ID as stock ONUs do. */
++		memset(object->data, ' ', sizeof(agent->config.equipment_id));
+ 		memcpy(object->data, agent->config.equipment_id,
+-		       min(sizeof(agent->config.equipment_id),
+-			   sizeof(object->data)));
++		       min(eqid_len, sizeof(object->data)));
+ 		object->data[20] = agent->config.omcc_version;
+ 		queues = omci_mib_count_class(agent, OMCI_CLASS_PRIORITY_QUEUE);
+ 		put_unaligned_be16(queues, object->data + 25);

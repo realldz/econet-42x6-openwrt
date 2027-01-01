@@ -1,0 +1,223 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: eth: RCU-protected O(1) indexed GPON service lookup
+
+airoha_eth_xpon_lookup_service() previously acquired xpon_service_lock
+and linearly scanned all 256 xpon_services[] slots on every GPON TX
+packet.
+
+Replace the hot-path lookup with an immutable RCU-published snapshot
+(struct airoha_xpon_service_table) rebuilt under xpon_service_lock only
+when OMCI adds, deletes or flushes services:
+- O(1) direct VLAN ID index (vid_map[0..4095]) for VID-only services
+  when no preceding PCP-only rule applies.
+- O(1) default_service fallback for unmatched/untagged packets when no
+  PCP-only rule applies.
+- Compact active-entry scan (only valid entries, preserving exact slot
+  ordering) for PCP-discriminated rules.
+- Automatic locked fallback on allocation failure and clean kfree_rcu()
+  teardown on service updates and driver remove.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -744,6 +744,7 @@
+ 
+ 	/* Protects GPON GEM/T-CONT service classification. */
+ 	spinlock_t xpon_service_lock;
++	struct airoha_xpon_service_table __rcu *xpon_service_tbl;
+ 	struct airoha_xpon_service_cfg
+ 		xpon_services[AIROHA_XPON_MAX_SERVICES];
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3896,15 +3896,153 @@
+ 	return 0;
+ }
+ 
++#define AIROHA_XPON_SVC_NONE		0xffffU
++#define AIROHA_XPON_SVC_SLOWPATH	0xfffeU
++
++struct airoha_xpon_service_table {
++	struct rcu_head rcu;
++	u16 vid_map[VLAN_N_VID];
++	u16 default_idx;
++	u16 count;
++	bool has_pcp_only;
++	struct airoha_xpon_service_cfg entries[];
++};
++
++static void
++airoha_eth_xpon_rebuild_service_table_locked(struct airoha_gdm_dev *dev)
++{
++	struct airoha_xpon_service_table *old, *tbl;
++	u16 count = 0, idx = 0;
++	int i;
++
++	lockdep_assert_held(&dev->xpon_service_lock);
++
++	for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
++		if (dev->xpon_services[i].valid)
++			count++;
++	}
++
++	old = rcu_dereference_protected(dev->xpon_service_tbl,
++					lockdep_is_held(&dev->xpon_service_lock));
++	if (!count) {
++		rcu_assign_pointer(dev->xpon_service_tbl, NULL);
++		if (old)
++			kfree_rcu(old, rcu);
++		return;
++	}
++
++	tbl = kzalloc(struct_size(tbl, entries, count), GFP_ATOMIC);
++	if (!tbl) {
++		/*
++		 * Fall back cleanly to the locked array scan on allocation
++		 * failure rather than leaving a stale RCU snapshot published.
++		 */
++		rcu_assign_pointer(dev->xpon_service_tbl, NULL);
++		if (old)
++			kfree_rcu(old, rcu);
++		return;
++	}
++
++	memset(tbl->vid_map, 0xff, sizeof(tbl->vid_map));
++	tbl->default_idx = AIROHA_XPON_SVC_NONE;
++	tbl->count = count;
++
++	for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
++		const struct airoha_xpon_service_cfg *s = &dev->xpon_services[i];
++
++		if (!s->valid)
++			continue;
++		tbl->entries[idx] = *s;
++		if (s->default_service)
++			tbl->default_idx = idx;
++		if (!s->vlan_valid && s->pcp_valid)
++			tbl->has_pcp_only = true;
++		idx++;
++	}
++
++	if (!tbl->has_pcp_only) {
++		for (idx = 0; idx < count; idx++) {
++			const struct airoha_xpon_service_cfg *s =
++				&tbl->entries[idx];
++
++			if (!s->vlan_valid || s->vlan_id >= VLAN_N_VID)
++				continue;
++			if (tbl->vid_map[s->vlan_id] == AIROHA_XPON_SVC_NONE) {
++				tbl->vid_map[s->vlan_id] = s->pcp_valid ?
++					AIROHA_XPON_SVC_SLOWPATH : idx;
++			}
++		}
++	}
++
++	rcu_assign_pointer(dev->xpon_service_tbl, tbl);
++	if (old)
++		kfree_rcu(old, rcu);
++}
++
+ static int
+ airoha_eth_xpon_lookup_service(struct airoha_gdm_dev *dev,
+ 			       bool vlan_valid, u16 vlan_id,
+ 			       bool pcp_valid, u8 pcp,
+ 			       struct airoha_xpon_tx_info *info)
+ {
++	const struct airoha_xpon_service_table *tbl;
+ 	const struct airoha_xpon_service_cfg *fallback = NULL;
+ 	int i;
+ 
++	rcu_read_lock();
++	tbl = rcu_dereference(dev->xpon_service_tbl);
++	if (likely(tbl)) {
++		if (!tbl->has_pcp_only) {
++			if (vlan_valid && vlan_id < VLAN_N_VID) {
++				u16 idx = tbl->vid_map[vlan_id];
++
++				if (likely(idx < tbl->count)) {
++					fallback = &tbl->entries[idx];
++					goto found_rcu;
++				}
++				if (idx == AIROHA_XPON_SVC_NONE) {
++					if (tbl->default_idx < tbl->count)
++						fallback = &tbl->entries[tbl->default_idx];
++					goto found_rcu;
++				}
++			} else if (!vlan_valid) {
++				if (tbl->default_idx < tbl->count)
++					fallback = &tbl->entries[tbl->default_idx];
++				goto found_rcu;
++			}
++		}
++
++		for (i = 0; i < tbl->count; i++) {
++			const struct airoha_xpon_service_cfg *service =
++				&tbl->entries[i];
++
++			if (service->default_service)
++				fallback = service;
++			if (!service->vlan_valid && !service->pcp_valid)
++				continue;
++			if (service->vlan_valid &&
++			    (!vlan_valid || service->vlan_id != vlan_id))
++				continue;
++			if (service->pcp_valid &&
++			    (!pcp_valid || service->pcp != pcp))
++				continue;
++			fallback = service;
++			break;
++		}
++found_rcu:
++		if (fallback) {
++			info->gem_port_id = fallback->gem_port_id;
++			info->tcont = fallback->tcont;
++			info->queue = fallback->queue;
++			info->oam = false;
++			rcu_read_unlock();
++			return 0;
++		}
++		rcu_read_unlock();
++		return -ENOENT;
++	}
++	rcu_read_unlock();
++
+ 	spin_lock_bh(&dev->xpon_service_lock);
+ 	for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
+ 		const struct airoha_xpon_service_cfg *service;
+@@ -4080,6 +4218,7 @@
+ 			dev->xpon_services[i].default_service = false;
+ 	dev->xpon_services[empty] = *cfg;
+ 	dev->xpon_services[empty].valid = true;
++	airoha_eth_xpon_rebuild_service_table_locked(dev);
+ 	spin_unlock_bh(&dev->xpon_service_lock);
+ 
+ 	return 0;
+@@ -4108,6 +4247,8 @@
+ 		found = true;
+ 		break;
+ 	}
++	if (found)
++		airoha_eth_xpon_rebuild_service_table_locked(dev);
+ 	spin_unlock_bh(&dev->xpon_service_lock);
+ 
+ 	return found;
+@@ -4146,6 +4287,7 @@
+ 
+ 	spin_lock_bh(&dev->xpon_service_lock);
+ 	memset(dev->xpon_services, 0, sizeof(dev->xpon_services));
++	airoha_eth_xpon_rebuild_service_table_locked(dev);
+ 	spin_unlock_bh(&dev->xpon_service_lock);
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_xpon_flush_services);
+@@ -6246,6 +6388,10 @@
+ 
+ 			netdev = netdev_from_priv(dev);
+ 			unregister_netdev(netdev);
++			spin_lock_bh(&dev->xpon_service_lock);
++			memset(dev->xpon_services, 0, sizeof(dev->xpon_services));
++			airoha_eth_xpon_rebuild_service_table_locked(dev);
++			spin_unlock_bh(&dev->xpon_service_lock);
+ 			phylink_destroy(dev->phylink);
+ 			of_node_put(netdev->dev.of_node);
+ 		}

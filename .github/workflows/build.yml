@@ -232,6 +232,10 @@ jobs:
         run: |
           set -e
           args=("$OWRT_DIR" --variant "$IN_VARIANT" -j "$(nproc)")
+          # the packages of 'full' are declared by the xPON part
+          if [ "$IN_VARIANT" = "full" ]; then
+            args+=(--with-pon)
+          fi
           # Kernel modules beyond the image's own.  The archive published for this
           # release can only hold what this build selects, and airoha/en7523 is
           # FEATURES:=source-only, so there is no OpenWrt feed to fall back on

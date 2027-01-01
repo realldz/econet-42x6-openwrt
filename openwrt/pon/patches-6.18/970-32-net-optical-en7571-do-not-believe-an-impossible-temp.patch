@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:51:45 +0700
+Subject: [PATCH] net: optical: en7571: do not believe an impossible
+ temperature
+
+A dead ADC reads 492 degC. The driver chose the APD voltage for it and
+reported it to the OLT. Keep the last good value, or the default if there
+was none, and leave the temperature out of the telemetry.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/optical/airoha/airoha_lddla.h      |  1 +
+ drivers/net/optical/airoha/airoha_lddla_core.c |  2 +-
+ drivers/net/optical/airoha/en7571_adcloop.c    | 14 ++++++++++++--
+ drivers/net/optical/airoha/en7571_main.c       |  5 +++--
+ drivers/net/optical/airoha/en7571_regs.h       |  2 ++
+ 5 files changed, 19 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/optical/airoha/airoha_lddla.h b/drivers/net/optical/airoha/airoha_lddla.h
+index f9c09df..50cf9f3 100644
+--- a/drivers/net/optical/airoha/airoha_lddla.h
++++ b/drivers/net/optical/airoha/airoha_lddla.h
+@@ -233,6 +233,7 @@ struct airoha_lddla {
+ 	bool tx_enabled;
+ 	bool tx_fault_latched;
+ 	bool i2c_failed;
++	bool temp_bad;	/* the last temperature was impossible */
+ 	u32 i2c_errors;
+ 	u8 tx_alarm_streak;
+ 	u8 rogue_clear_count;
+diff --git a/drivers/net/optical/airoha/airoha_lddla_core.c b/drivers/net/optical/airoha/airoha_lddla_core.c
+index adef864..ba4cfe0 100644
+--- a/drivers/net/optical/airoha/airoha_lddla_core.c
++++ b/drivers/net/optical/airoha/airoha_lddla_core.c
+@@ -586,7 +586,7 @@ airoha_lddla_frontend_get_telemetry(
+ 	if (ops->bosa_temp_refresh || ops->temp_refresh) {
+ 		telemetry->temperature_mc = ops->bosa_temp_refresh ?
+ 			ops->bosa_temp_refresh(lddla) : ops->temp_refresh(lddla);
+-		if (lddla->i2c_errors == errors)
++		if (lddla->i2c_errors == errors && !lddla->temp_bad)
+ 			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
+ 		errors = lddla->i2c_errors;
+ 	}
+diff --git a/drivers/net/optical/airoha/en7571_adcloop.c b/drivers/net/optical/airoha/en7571_adcloop.c
+index a5d9176..021a0f6 100644
+--- a/drivers/net/optical/airoha/en7571_adcloop.c
++++ b/drivers/net/optical/airoha/en7571_adcloop.c
+@@ -188,20 +188,30 @@ void en7571_efuse_temp(struct en7571_priv *priv)
+  * with T_V_offset / T_V_slope held x10 (default 4958 / 3275 = 495.8 / 327.5).
+  *
+  * The voltage of the APD follows from the result, so keep the last one when a
+- * transfer failed.
++ * transfer failed or the ADC returns nonsense; a dead ADC reads 492 degC.
+  */
+ void en7571_temp_update(struct en7571_priv *priv)
+ {
+ 	u32 errors = priv->lddla.i2c_errors;
+ 	u32 raw = en7571_adc_temp(priv);
+ 	s64 sensor_uv = en7571_adc_code_to_uv(priv, raw);
++	s32 temp;
+ 
+ 	if (priv->lddla.i2c_errors != errors)
+ 		return;
+ 
+-	priv->ic_temp_mc = 100 * priv->temp_offset_x10 -
++	temp = 100 * priv->temp_offset_x10 -
+ 		div_s64((s64)priv->temp_slope_x10 * sensor_uv, 10000) -
+ 		priv->efuse_offset_mc - EN7571_EFUSE_FIXED_OFFSET_MC;
++	priv->lddla.temp_bad = temp < EN7571_TEMP_MIN_MC ||
++			       temp > EN7571_TEMP_MAX_MC;
++	if (priv->lddla.temp_bad) {
++		dev_warn_once(priv->lddla.dev,
++			      "%d degC cannot be true, staying with %d\n",
++			      temp / 1000, priv->ic_temp_mc / 1000);
++		return;
++	}
++	priv->ic_temp_mc = temp;
+ 	priv->bosa_temp_mc = priv->ic_temp_mc - priv->bosa_temp_offset_mc;
+ 	priv->env_temp_mc = priv->ic_temp_mc - priv->env_temp_offset_mc;
+ }
+diff --git a/drivers/net/optical/airoha/en7571_main.c b/drivers/net/optical/airoha/en7571_main.c
+index 3107e74..79e28d2 100644
+--- a/drivers/net/optical/airoha/en7571_main.c
++++ b/drivers/net/optical/airoha/en7571_main.c
+@@ -624,8 +624,9 @@ static void en7571_op_diag(struct airoha_lddla *lddla, struct seq_file *s)
+ 		   priv->sw_loop ? "software" : "dual-closed");
+ 	seq_printf(s, "kt:          %d\n", priv->kt);
+ 	seq_printf(s, "ddmi mod:    0x%04x\n", en7571_mod_ddmi(priv));
+-	seq_printf(s, "ic_temp:     %d.%03d degC\n",
+-		   priv->ic_temp_mc / 1000, abs(priv->ic_temp_mc % 1000));
++	seq_printf(s, "ic_temp:     %d.%03d degC%s\n",
++		   priv->ic_temp_mc / 1000, abs(priv->ic_temp_mc % 1000),
++		   priv->lddla.temp_bad ? " (not measured)" : "");
+ 	seq_printf(s, "bosa_temp:   %d.%03d degC\n",
+ 		   priv->bosa_temp_mc / 1000, abs(priv->bosa_temp_mc % 1000));
+ 	seq_printf(s, "apd_voltage: %d mV\n", priv->apd_voltage_mv);
+diff --git a/drivers/net/optical/airoha/en7571_regs.h b/drivers/net/optical/airoha/en7571_regs.h
+index 7fe36f9..320121d 100644
+--- a/drivers/net/optical/airoha/en7571_regs.h
++++ b/drivers/net/optical/airoha/en7571_regs.h
+@@ -353,6 +353,8 @@
+  */
+ #define EN7571_TEMP_OFFSET_X10_DEF	4958	/* ADC code at 0 degC, x10 (495.8) */
+ #define EN7571_TEMP_SLOPE_X10_DEF	3275	/* degC/V scale, x10 (327.5) */
++#define EN7571_TEMP_MIN_MC		(-60000)	/* beyond these the ADC is wrong */
++#define EN7571_TEMP_MAX_MC		150000
+ #define EN7571_EFUSE_FIXED_OFFSET_MC	3440	/* fixed eFuse correction (3.44 degC) */
+ #define EN7571_EFUSE_STEP_MC		300	/* eFuse code step (0.3 degC) */
+ #define EN7571_EFUSE_SIGN_THRESHOLD	128	/* two's-complement boundary (8-bit) */

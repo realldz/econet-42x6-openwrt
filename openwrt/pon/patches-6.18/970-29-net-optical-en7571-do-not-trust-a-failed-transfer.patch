@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:16:15 +0700
+Subject: [PATCH] net: optical: en7571: do not trust a failed transfer
+
+Not every step of the start reports errors, so a chip that was programmed
+only in part went into service; now it stays dark and is programmed again.
+A temperature that could not be read no longer sets the APD voltage, and
+such values are not marked valid in the telemetry.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ .../net/optical/airoha/airoha_lddla_core.c    | 30 ++++++++++++-------
+ drivers/net/optical/airoha/en7571_adcloop.c   |  7 +++++
+ drivers/net/optical/airoha/en7571_main.c      |  9 ++++++
+ 3 files changed, 36 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/net/optical/airoha/airoha_lddla_core.c b/drivers/net/optical/airoha/airoha_lddla_core.c
+index 7af37f6..adef864 100644
+--- a/drivers/net/optical/airoha/airoha_lddla_core.c
++++ b/drivers/net/optical/airoha/airoha_lddla_core.c
+@@ -569,6 +569,7 @@ airoha_lddla_frontend_get_telemetry(
+ {
+ 	struct airoha_lddla *lddla = optical_frontend_get_drvdata(frontend);
+ 	const struct airoha_lddla_ops *ops;
++	u32 errors;
+ 	int ret;
+ 
+ 	if (!lddla || !telemetry)
+@@ -579,29 +580,38 @@ airoha_lddla_frontend_get_telemetry(
+ 	if (ret)
+ 		return ret;
+ 
++	/* A value counts only if every transfer for it went through. */
+ 	memset(telemetry, 0, sizeof(*telemetry));
+-	if (ops->bosa_temp_refresh) {
+-		telemetry->temperature_mc = ops->bosa_temp_refresh(lddla);
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
+-	} else if (ops->temp_refresh) {
+-		telemetry->temperature_mc = ops->temp_refresh(lddla);
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
++	errors = lddla->i2c_errors;
++	if (ops->bosa_temp_refresh || ops->temp_refresh) {
++		telemetry->temperature_mc = ops->bosa_temp_refresh ?
++			ops->bosa_temp_refresh(lddla) : ops->temp_refresh(lddla);
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TEMPERATURE;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->vcc_refresh) {
+ 		telemetry->voltage_uv = ops->vcc_refresh(lddla) * 100U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_VOLTAGE;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_VOLTAGE;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->bias_refresh) {
+ 		telemetry->bias_ua = ops->bias_refresh(lddla) * 2U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_BIAS;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_BIAS;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->tx_power_refresh) {
+ 		telemetry->tx_power_nw = ops->tx_power_refresh(lddla) * 100U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TX_POWER;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_TX_POWER;
++		errors = lddla->i2c_errors;
+ 	}
+ 	if (ops->rx_power_refresh) {
+ 		telemetry->rx_power_nw = ops->rx_power_refresh(lddla) * 100U;
+-		telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_RX_POWER;
++		if (lddla->i2c_errors == errors)
++			telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_RX_POWER;
+ 	}
+ 	telemetry->alarms = lddla->alarm;
+ 	telemetry->valid |= OPTICAL_FRONTEND_TELEMETRY_F_ALARMS;
+diff --git a/drivers/net/optical/airoha/en7571_adcloop.c b/drivers/net/optical/airoha/en7571_adcloop.c
+index 3d3822d..a5d9176 100644
+--- a/drivers/net/optical/airoha/en7571_adcloop.c
++++ b/drivers/net/optical/airoha/en7571_adcloop.c
+@@ -186,12 +186,19 @@ void en7571_efuse_temp(struct en7571_priv *priv)
+  *   IC_temp        = 495.8 - 327.5 * sensor_voltage - eFuse_offset - 3.44
+  *   BOSA_temp      = IC_temp - BOSA_offset
+  * with T_V_offset / T_V_slope held x10 (default 4958 / 3275 = 495.8 / 327.5).
++ *
++ * The voltage of the APD follows from the result, so keep the last one when a
++ * transfer failed.
+  */
+ void en7571_temp_update(struct en7571_priv *priv)
+ {
++	u32 errors = priv->lddla.i2c_errors;
+ 	u32 raw = en7571_adc_temp(priv);
+ 	s64 sensor_uv = en7571_adc_code_to_uv(priv, raw);
+ 
++	if (priv->lddla.i2c_errors != errors)
++		return;
++
+ 	priv->ic_temp_mc = 100 * priv->temp_offset_x10 -
+ 		div_s64((s64)priv->temp_slope_x10 * sensor_uv, 10000) -
+ 		priv->efuse_offset_mc - EN7571_EFUSE_FIXED_OFFSET_MC;
+diff --git a/drivers/net/optical/airoha/en7571_main.c b/drivers/net/optical/airoha/en7571_main.c
+index c138855..3107e74 100644
+--- a/drivers/net/optical/airoha/en7571_main.c
++++ b/drivers/net/optical/airoha/en7571_main.c
+@@ -131,6 +131,7 @@ static void en7571_load_config(struct en7571_priv *priv)
+ int en7571_init(struct en7571_priv *priv)
+ {
+ 	static const u8 zero[4] = { 0, 0, 0, 0 };
++	u32 errors = priv->lddla.i2c_errors;
+ 	u32 magic;
+ 	int ret;
+ 
+@@ -209,6 +210,14 @@ int en7571_init(struct en7571_priv *priv)
+ 	en7571_config(priv);
+ 	priv->lddla.ready = priv->lddla.bob_valid;
+ 
++	/* Not every step reports errors. en7571_recover() starts over. */
++	if (priv->lddla.i2c_errors != errors) {
++		priv->lddla.i2c_failed = true;
++		dev_err(priv->lddla.dev,
++			"EN7571 not programmed completely, TX stays dark until it is\n");
++		return 0;
++	}
++
+ 	dev_info(priv->lddla.dev,
+ 		 "EN7571 initialised (TX dark until enabled): %s, rev %d, KT%d, DDMI%d\n",
+ 		 priv->lddla.pon_mode == EN7571_PON_GPON ? "GPON" : "EPON",

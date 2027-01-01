@@ -1,0 +1,406 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: ppe: en7523: move to another FOE table on every wipe
+
+A stopped PPE that still has a DRAM write in flight can put an old entry back
+after the table was wiped, verified and the engine restarted. BUSY and a 20 ms
+settle do not exclude that.
+
+Keep a ring of four tables and point PPE_TB_BASE at the next one in every wipe,
+while the engine is off. A write issued before that lands in a table that is
+not looked up any more, and a table rests for a second before it is used again.
+Retired tables are zeroed, so an entry found there later is a late write-back:
+the next wipe finds it and latches the fault, since the SRAM entries cannot be
+moved. The three extra tables are allocated at the first offload request.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -855,6 +855,9 @@
+ 		atomic64_t wipe_retry;
+ 		atomic64_t late_writeback;
+ 		atomic64_t sram_selftest_fail;
++		/* table ring: switches, entries found written after retiring */
++		atomic64_t table_switches;
++		atomic64_t retired_writeback;
+ 	} en7523_stats;
+ 
+ 	struct dentry *debugfs_dir;
+@@ -1054,6 +1057,7 @@
+ bool airoha_ppe_en7523_xpon_tc_allowed(void);
+ void airoha_ppe_en7523_xpon_services_changed(struct airoha_eth *eth);
+ bool airoha_ppe_en7523_engine_on(struct airoha_ppe *ppe);
++u32 airoha_ppe_en7523_retired_dirty(struct airoha_ppe *ppe);
+ void airoha_ppe_en7523_scan(struct airoha_ppe *ppe, u32 *bound, u32 *gpon_up);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -2722,6 +2722,164 @@
+  */
+ #define EN7523_PPE_SETTLE_MS	20
+ 
++/* The EN7523 FOE table is DMA memory the PPE reads and writes by itself.
++ * A device-managed buffer would be freed right after remove() whether or
++ * not the engine has stopped, and BUSY=0 may not cover a late write-back
++ * (H-01). So the memory is never returned to the allocator once it has been
++ * handed out: remove() keeps it and the next probe reuses it.
++ *
++ * There is a ring of tables. Only one is in PPE_TB_BASE; every wipe moves on to
++ * the next while the engine is stopped. A DRAM write that was issued before
++ * the switch and lands after the restart then hits a retired table, which is
++ * never looked up, instead of resurrecting an entry. A table comes back into
++ * use no earlier than EN7523_PPE_RETIRE_MS after it was retired. It is zeroed
++ * when it is retired, so a word that is not zero later is a late write-back.
++ * Not covered: the SRAM entries, which live inside the engine, a write whose
++ * address the engine would only compute after the switch, and one that takes
++ * longer than the retire time.
++ *
++ * If the engine was not proven stopped the memory is additionally marked
++ * leaked and never handed out again (a reboot is the only way to a known
++ * state): a timeout is not quiescence.
++ */
++#define EN7523_FOE_TABLES	4
++#define EN7523_PPE_RETIRE_MS	1000
++
++static struct {
++	void *cpu[EN7523_FOE_TABLES];
++	dma_addr_t dma[EN7523_FOE_TABLES];
++	/* valid for the tables that have been retired at least once */
++	unsigned long retired[EN7523_FOE_TABLES];
++	bool armed[EN7523_FOE_TABLES];
++	size_t size;
++	unsigned int active;
++	bool leak;
++} en7523_foe_buf;
++
++static bool airoha_ppe_en7523_have_tables(void)
++{
++	int i;
++
++	for (i = 0; i < EN7523_FOE_TABLES; i++)
++		if (!en7523_foe_buf.cpu[i])
++			return false;
++
++	return true;
++}
++
++static void airoha_ppe_en7523_retire(unsigned int t)
++{
++	memset(en7523_foe_buf.cpu[t], 0, en7523_foe_buf.size);
++	/* from here on any non-zero word was written by the engine */
++	wmb();
++	en7523_foe_buf.retired[t] = jiffies;
++	en7523_foe_buf.armed[t] = true;
++}
++
++/* en7523_flush_mutex held. Entries of retired table t (all of them for t < 0)
++ * that the engine wrote after the table was retired. Every kind of write-back
++ * rewrites ib1, so that word is enough. The SRAM shadow in front of the DRAM
++ * part is host-only memory.
++ */
++static u32 airoha_ppe_en7523_retired_scan(struct airoha_ppe *ppe, int t)
++{
++	u32 i, n = airoha_ppe_get_total_num_entries(ppe), dirty = 0;
++	int k;
++
++	lockdep_assert_held(&ppe->en7523_flush_mutex);
++
++	for (k = 0; k < EN7523_FOE_TABLES; k++) {
++		struct airoha_foe_entry *hwe = en7523_foe_buf.cpu[k];
++
++		if ((t >= 0 && k != t) || k == en7523_foe_buf.active ||
++		    !en7523_foe_buf.armed[k])
++			continue;
++
++		for (i = airoha_ppe_get_total_sram_num_entries(ppe); i < n; i++) {
++			u32 ib1 = READ_ONCE(hwe[i].ib1);
++
++			if (!ib1)
++				continue;
++			if (!dirty++)
++				dev_warn(ppe->eth->dev,
++					 "EN7523 PPE: late write-back into retired FOE table %d, entry %u: ib1 0x%08x\n",
++					 k, i, ib1);
++		}
++		cond_resched();
++	}
++
++	return dirty;
++}
++
++/* debugfs, process context */
++u32 airoha_ppe_en7523_retired_dirty(struct airoha_ppe *ppe)
++{
++	u32 dirty;
++
++	mutex_lock(&ppe->en7523_flush_mutex);
++	dirty = airoha_ppe_en7523_retired_scan(ppe, -1);
++	mutex_unlock(&ppe->en7523_flush_mutex);
++
++	return dirty;
++}
++
++/* en7523_flush_mutex held, engine stopped and BUSY waited for. Make the next
++ * table the active one. Fails if the engine wrote to any table after it was retired
++ * (then "stopped" did not mean stopped, and the SRAM entries, which cannot be
++ * switched, are just as suspect) or if TB_BASE does not read back.
++ */
++static int airoha_ppe_en7523_switch_table(struct airoha_ppe *ppe)
++{
++	u32 sram_tb_size = airoha_ppe_get_total_sram_num_entries(ppe) *
++			   sizeof(struct airoha_foe_entry);
++	unsigned int old = en7523_foe_buf.active;
++	unsigned int next = (old + 1) % EN7523_FOE_TABLES;
++	struct airoha_eth *eth = ppe->eth;
++	u32 dirty, base;
++	int i, err = 0;
++
++	lockdep_assert_held(&ppe->en7523_flush_mutex);
++
++	if (!airoha_ppe_en7523_have_tables())
++		return -ENOMEM;
++
++	/* many wipes in a row: stay on the CPU path until it has rested */
++	if (en7523_foe_buf.armed[next]) {
++		unsigned long end = en7523_foe_buf.retired[next] +
++				    msecs_to_jiffies(EN7523_PPE_RETIRE_MS) + 1;
++
++		if (time_before(jiffies, end))
++			msleep(jiffies_to_msecs(end - jiffies));
++	}
++
++	dirty = airoha_ppe_en7523_retired_scan(ppe, -1);
++	if (dirty) {
++		atomic64_add(dirty, &ppe->en7523_stats.retired_writeback);
++		err = -EIO;
++	}
++
++	memset(en7523_foe_buf.cpu[next], 0, en7523_foe_buf.size);
++	/* zeroed before the engine can be pointed at it */
++	wmb();
++	base = en7523_foe_buf.dma[next] + sram_tb_size;
++
++	spin_lock_bh(&ppe_lock);
++	ppe->foe = en7523_foe_buf.cpu[next];
++	ppe->foe_dma = en7523_foe_buf.dma[next];
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		airoha_fe_wr(eth, REG_PPE_TB_BASE(i), base);
++		if (airoha_fe_rr(eth, REG_PPE_TB_BASE(i)) != base)
++			err = -EIO;
++	}
++	en7523_foe_buf.active = next;
++	spin_unlock_bh(&ppe_lock);
++
++	airoha_ppe_en7523_retire(old);
++	atomic64_inc(&ppe->en7523_stats.table_switches);
++
++	return err;
++}
++
+ /* Process context, en7523_flush_mutex held. Stop the engine, wipe the
+  * whole table, verify by read-back, and restart the engine only if the
+  * offload is still wanted, nothing faulted and no new quiesce request
+@@ -2729,10 +2887,11 @@
+  */
+ static int airoha_ppe_en7523_flush(struct airoha_ppe *ppe)
+ {
+-	u32 gen, flushed = 0, live = 0;
++	u32 gen, flushed, live = 0;
+ 	unsigned long flags;
+ 	bool resumed = false;
+-	int try, err = 0;
++	int try, err = 0, switch_err;
++	unsigned int retired;
+ 
+ 	lockdep_assert_held(&ppe->en7523_flush_mutex);
+ 
+@@ -2744,15 +2903,31 @@
+ 
+ 	airoha_ppe_en7523_wait_idle(ppe);
+ 
++	/* SRAM through its port, and the count of what was bound; the DRAM part
++	 * is then replaced as a whole
++	 */
++	flushed = airoha_ppe_en7523_wipe(ppe);
++	retired = en7523_foe_buf.active;
++	switch_err = airoha_ppe_en7523_switch_table(ppe);
++
+ 	for (try = 0; try < 3; try++) {
+-		if (try)
++		/* first pass: SRAM wiped just above, the new table is zeroed */
++		if (try) {
+ 			atomic64_inc(&ppe->en7523_stats.wipe_retry);
+-		flushed += airoha_ppe_en7523_wipe(ppe);
++			flushed += airoha_ppe_en7523_wipe(ppe);
++		}
+ 		live = airoha_ppe_en7523_count_live(ppe);
+ 		if (!live) {
+ 			/* exp3: settle, then verify again */
+ 			msleep(EN7523_PPE_SETTLE_MS);
+ 			live = airoha_ppe_en7523_count_live(ppe);
++			/* a write that lands within the settle time is what the
++			 * settle is for: clear it and settle again
++			 */
++			if (airoha_ppe_en7523_retired_scan(ppe, retired)) {
++				airoha_ppe_en7523_retire(retired);
++				live = max(live, 1U);
++			}
+ 			if (live)
+ 				atomic64_inc(&ppe->en7523_stats.late_writeback);
+ 		}
+@@ -2760,6 +2935,8 @@
+ 			break;
+ 		airoha_ppe_en7523_wait_idle(ppe);
+ 	}
++	if (switch_err)
++		live = max(live, 1U);
+ 	/* exp3: the read-backs above only mean something if the SRAM port
+ 	 * really moves data with the engine stopped
+ 	 */
+@@ -2951,28 +3128,11 @@
+ 	.notifier_call = airoha_ppe_en7523_netdev_event,
+ };
+ 
+-/* The EN7523 FOE table is DMA memory the PPE reads and writes by itself.
+- * A device-managed buffer would be freed right after remove() whether or
+- * not the engine has stopped, and BUSY=0 may not cover a late write-back
+- * of a cached entry (H-01). So the table is never returned to the
+- * allocator once it has been handed out: remove() keeps it (about 1 MiB)
+- * and the next probe reuses it, zeroed. A late write then lands in memory
+- * we still own. If the engine was not proven stopped the table is
+- * additionally marked leaked and never handed out again (a reboot is the
+- * only way to a known state): a timeout is not quiescence.
+- */
+-static struct {
+-	void *cpu;
+-	dma_addr_t dma;
+-	size_t size;
+-	bool leak;
+-} en7523_foe_buf;
+-
+ static void airoha_ppe_en7523_foe_release(void *data)
+ {
+ 	struct device *dev = data;
+ 
+-	if (!en7523_foe_buf.cpu)
++	if (!en7523_foe_buf.cpu[0])
+ 		return;
+ 	if (en7523_foe_buf.leak)
+ 		dev_crit(dev, "EN7523 PPE not proven stopped: FOE table (%zu bytes) leaked on purpose\n",
+@@ -2982,12 +3142,39 @@
+ 			 en7523_foe_buf.size);
+ }
+ 
++/* All tables, or HW NAT stays locked. Process context, at the first offload
++ * request: a router that never uses HW NAT does not pay for them.
++ */
++static int airoha_ppe_en7523_alloc_tables(struct airoha_ppe *ppe)
++{
++	int i;
++
++	for (i = 0; i < EN7523_FOE_TABLES; i++) {
++		if (en7523_foe_buf.cpu[i])
++			continue;
++		en7523_foe_buf.cpu[i] =
++			dma_alloc_coherent(ppe->eth->dev, en7523_foe_buf.size,
++					   &en7523_foe_buf.dma[i],
++					   GFP_KERNEL | __GFP_NOWARN);
++		if (!en7523_foe_buf.cpu[i]) {
++			dev_err(ppe->eth->dev, "EN7523 PPE unavailable: no memory for FOE table %d, HW NAT locked, Ethernet continues on the CPU path\n",
++				i);
++			ppe->en7523_init_err = -ENOMEM;
++			WRITE_ONCE(ppe->en7523_fault, true);
++			return -ENOMEM;
++		}
++		memset(en7523_foe_buf.cpu[i], 0, en7523_foe_buf.size);
++	}
++
++	return 0;
++}
++
+ static void *airoha_ppe_en7523_foe_alloc(struct device *dev, size_t size,
+ 					 dma_addr_t *dma)
+ {
+-	void *p;
++	unsigned int t = en7523_foe_buf.active;
+ 
+-	if (en7523_foe_buf.cpu) {
++	if (en7523_foe_buf.cpu[0]) {
+ 		/* The previous table was leaked because the engine was not
+ 		 * proven stopped: its address may still be in TB_BASE. Never
+ 		 * hand it out again and do not allocate a second one; a
+@@ -2997,30 +3184,32 @@
+ 			dev_crit(dev, "EN7523 PPE: previous FOE table was leaked (engine not proven stopped); refusing to probe again, reboot needed\n");
+ 			return NULL;
+ 		}
+-		/* kept after a proven stop: reuse, starting from zero. Let any
+-		 * late write-back of the previous session land first (the
+-		 * window is unmeasured, H-01; this is the same settle the flush
+-		 * path uses, not a proof).
++		/* Kept after a proven stop. airoha_hw_init() has also put the
++		 * frame engine through its reset lines since then. Let any late
++		 * write-back of the previous session land first; the window is
++		 * unmeasured (H-01), and the first flush moves on to the next
++		 * table before the engine is started.
+ 		 */
+ 		msleep(EN7523_PPE_SETTLE_MS);
+-		memset(en7523_foe_buf.cpu, 0, size);
+-		*dma = en7523_foe_buf.dma;
+-		if (devm_add_action_or_reset(dev, airoha_ppe_en7523_foe_release,
+-					     dev))
++	} else {
++		void *p = dma_alloc_coherent(dev, size, &en7523_foe_buf.dma[0],
++					     GFP_KERNEL);
++
++		if (!p)
+ 			return NULL;
+-		return en7523_foe_buf.cpu;
++		en7523_foe_buf.cpu[0] = p;
++		en7523_foe_buf.size = size;
++		en7523_foe_buf.leak = false;
++		t = 0;
+ 	}
+-	p = dma_alloc_coherent(dev, size, dma, GFP_KERNEL);
+-	if (!p)
+-		return NULL;
+-	en7523_foe_buf.cpu = p;
+-	en7523_foe_buf.dma = *dma;
+-	en7523_foe_buf.size = size;
+-	en7523_foe_buf.leak = false;
++	memset(en7523_foe_buf.cpu[t], 0, size);
++
+ 	if (devm_add_action_or_reset(dev, airoha_ppe_en7523_foe_release, dev))
+ 		return NULL;
+ 
+-	return p;
++	*dma = en7523_foe_buf.dma[t];
++
++	return en7523_foe_buf.cpu[t];
+ }
+ 
+ /* Bound hardware flows: stop the engine now. Used by FLOW_CLS_DESTROY: an
+@@ -3257,6 +3446,9 @@
+ 		 * workqueue (suspected cause of the D-state hang 950-31 hid).
+ 		 */
+ 		dev_info(eth->dev, "EN7523: host-programmed PPE offload (no NPU)\n");
++		err = airoha_ppe_en7523_alloc_tables(ppe);
++		if (err)
++			return err;
+ 		airoha_ppe_hw_init(ppe);	/* leaves the engine off */
+ 		WRITE_ONCE(ppe->en7523_ready, true);
+ 		atomic64_inc(&ppe->en7523_stats.setup_ok);
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -400,7 +400,11 @@
+ 	P(wipe_retry);
+ 	P(late_writeback);
+ 	P(sram_selftest_fail);
++	P(table_switches);
++	P(retired_writeback);
+ #undef P
++	seq_printf(m, "retired_dirty_entries %u\n",
++		   ready ? airoha_ppe_en7523_retired_dirty(ppe) : 0);
+ 
+ 	return 0;
+ }

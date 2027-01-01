@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tr=C6=B0=C6=A1ng=20Ph=E1=BA=A1m=20Gia=20Nguy=C3=AAn?=
+ <231934554+gianguyen14@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:15:50 +0700
+Subject: [PATCH] net: airoha: gpon: let the emergency stop survive a reboot
+
+An ONU that the OLT disabled has to stay dark until the OLT allows it
+again, also when somebody restarts it. Report the change to user space and
+add gpon_emergency_stop, which takes the stored state before the interface
+goes up. A running session does not accept it.
+
+Record a Disable_Serial_Number that arrives in O7 as well: the ONU may be
+there for a reason of its own that ends earlier.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+---
+ drivers/net/ethernet/airoha/airoha_ploam.c | 59 ++++++++++++++--------
+ drivers/net/ethernet/airoha/airoha_ploam.h |  4 ++
+ drivers/net/ethernet/airoha/airoha_xpon.c  | 56 ++++++++++++++++++--
+ 3 files changed, 92 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.c b/drivers/net/ethernet/airoha/airoha_ploam.c
+index efb6688..d7e18d3 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.c
++++ b/drivers/net/ethernet/airoha/airoha_ploam.c
+@@ -240,6 +240,24 @@ static void ploam_set_state(struct ploam_priv *pp, enum gpon_state new_state)
+ 	 */
+ }
+ 
++/*
++ * Emergency stop by the OLT. It outlives a session, and the hardware layer lets
++ * user space keep it over a reboot.
++ */
++void ploam_set_emergency(struct ploam_priv *pp, bool on)
++{
++	if (pp->emergency_state == on)
++		return;
++
++	pp->emergency_state = on;
++	pp->ops->emergency_changed(pp->hw_priv, on);
++}
++
++bool ploam_get_emergency(const struct ploam_priv *pp)
++{
++	return pp->emergency_state;
++}
++
+ /* -----------------------------------------------------------------------
+  * Downstream message handlers
+  * Each handler is called after ONU-ID and filter checks pass.
+@@ -353,30 +371,27 @@ static void handle_disable_sn(struct ploam_priv *pp,
+ 			       const u8 c[PLOAM_CONTENT_LEN])
+ {
+ 	/* c[0]=mode, c[1..8]=SN */
++	bool own = !memcmp(&c[1], pp->sn, 8);
+ 	u8 mode = c[0];
+ 
+-	if (pp->state == GPON_O7_EMERGENCY_STOP) {
+-		if (mode == PLOAM_DISABLE_PARTICIPATE_ALL ||
+-		    (mode == PLOAM_DISABLE_PARTICIPATE &&
+-		     memcmp(&c[1], pp->sn, 8) == 0)) {
+-			pp->emergency_state = false;
+-			if (pp->hold)
+-				return;
+-			/*
+-			 * Activation starts over from O2, without the ONU-ID,
+-			 * the equalization delay or the PLOAM history of the
+-			 * session the OLT stopped.
+-			 */
+-			ploam_reset(pp);
+-			ploam_start(pp);
+-		}
+-	} else if (pp->state != GPON_O1_INITIAL) {
+-		if (mode == PLOAM_DISABLE_DENIED_ALL ||
+-		    (mode == PLOAM_DISABLE_DENIED &&
+-		     memcmp(&c[1], pp->sn, 8) == 0)) {
+-			pp->emergency_state = true;
+-			ploam_set_state(pp, GPON_O7_EMERGENCY_STOP);
+-		}
++	if (mode == PLOAM_DISABLE_DENIED_ALL ||
++	    (mode == PLOAM_DISABLE_DENIED && own)) {
++		/* Also in O7: a hold of our own may end before the OLT agrees. */
++		ploam_set_emergency(pp, true);
++		ploam_set_state(pp, GPON_O7_EMERGENCY_STOP);
++	} else if (pp->state == GPON_O7_EMERGENCY_STOP &&
++		   (mode == PLOAM_DISABLE_PARTICIPATE_ALL ||
++		    (mode == PLOAM_DISABLE_PARTICIPATE && own))) {
++		ploam_set_emergency(pp, false);
++		if (pp->hold)
++			return;
++		/*
++		 * Activation starts over from O2, without the ONU-ID, the
++		 * equalization delay or the PLOAM history of the session the
++		 * OLT stopped.
++		 */
++		ploam_reset(pp);
++		ploam_start(pp);
+ 	}
+ }
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_ploam.h b/drivers/net/ethernet/airoha/airoha_ploam.h
+index 6d8142b..39c3561 100644
+--- a/drivers/net/ethernet/airoha/airoha_ploam.h
++++ b/drivers/net/ethernet/airoha/airoha_ploam.h
+@@ -112,6 +112,7 @@ struct ploam_msg {
+  * @state_changed: ONU activation state has changed; start/stop TO1/TO2 timers,
+  *   manage carrier, MBI interface, etc.
+  * @deactivate: OLT sent Deactivate_ONU; trigger a full hardware disable/reset.
++ * @emergency_changed: the OLT disabled this ONU, or allowed it again.
+  */
+ struct ploam_ops {
+ 	void (*send_upstream)(void *priv, const struct ploam_msg *msg, int times);
+@@ -131,6 +132,7 @@ struct ploam_ops {
+ 	void (*set_alloc_id)(void *priv, u16 alloc_id, bool allocate);
+ 	void (*state_changed)(void *priv, enum gpon_state state);
+ 	void (*deactivate)(void *priv);
++	void (*emergency_changed)(void *priv, bool on);
+ };
+ 
+ struct ploam_priv;
+@@ -144,6 +146,8 @@ void ploam_set_identity(struct ploam_priv *pp, const u8 sn[8],
+ void ploam_reset(struct ploam_priv *pp);
+ void ploam_start(struct ploam_priv *pp);
+ void ploam_enter_hold_o7(struct ploam_priv *pp);
++void ploam_set_emergency(struct ploam_priv *pp, bool on);
++bool ploam_get_emergency(const struct ploam_priv *pp);
+ 
+ /* Downstream processing — call from the HW interrupt handler */
+ void ploam_handle_downstream(struct ploam_priv *pp,
+diff --git a/drivers/net/ethernet/airoha/airoha_xpon.c b/drivers/net/ethernet/airoha/airoha_xpon.c
+index 7372f26..fd3d438 100644
+--- a/drivers/net/ethernet/airoha/airoha_xpon.c
++++ b/drivers/net/ethernet/airoha/airoha_xpon.c
+@@ -1890,15 +1890,60 @@ static ssize_t gpon_bip_show(struct device *dev, struct device_attribute *attr,
+ }
+ static DEVICE_ATTR_RO(gpon_bip);
+ 
+-static struct attribute *gpon_bip_attrs[] = {
++static ssize_t gpon_emergency_stop_show(struct device *dev,
++					struct device_attribute *attr,
++					char *buf)
++{
++	struct xpon_priv *priv = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", ploam_get_emergency(priv->ploam));
++}
++
++/*
++ * An ONU that the OLT disabled has to stay dark after a reboot too. User space
++ * keeps the state and writes it here before the interface goes up. Once a
++ * session runs, only the OLT may stop or release it.
++ */
++static ssize_t gpon_emergency_stop_store(struct device *dev,
++					 struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct xpon_priv *priv = dev_get_drvdata(dev);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	if (READ_ONCE(priv->started))
++		return -EBUSY;
++
++	ploam_set_emergency(priv->ploam, on);
++	return count;
++}
++static DEVICE_ATTR_RW(gpon_emergency_stop);
++
++static struct attribute *gpon_attrs[] = {
+ 	&dev_attr_gpon_bip.attr,
++	&dev_attr_gpon_emergency_stop.attr,
+ 	NULL
+ };
+ 
+-static const struct attribute_group gpon_bip_group = {
+-	.attrs = gpon_bip_attrs,
++static const struct attribute_group gpon_group = {
++	.attrs = gpon_attrs,
+ };
+ 
++static void gpon_cb_emergency_changed(void *hw_priv, bool on)
++{
++	char *env[] = {
++		on ? "GPON_EMERGENCY_STOP=1" : "GPON_EMERGENCY_STOP=0", NULL
++	};
++	struct xpon_priv *priv = hw_priv;
++
++	dev_warn(priv->dev, "GPON emergency stop %s\n", on ? "set" : "lifted");
++	kobject_uevent_env(&priv->dev->kobj, KOBJ_CHANGE, env);
++}
++
+ static void gpon_cb_set_ber_interval(void *hw_priv, u32 interval_ms)
+ {
+ 	struct xpon_priv *priv = hw_priv;
+@@ -2659,6 +2704,7 @@ static const struct ploam_ops gpon_ploam_ops = {
+ 	.set_alloc_id        = gpon_cb_set_alloc_id,
+ 	.state_changed       = gpon_cb_state_changed,
+ 	.deactivate          = gpon_cb_deactivate,
++	.emergency_changed   = gpon_cb_emergency_changed,
+ };
+ 
+ /* -----------------------------------------------------------------------
+@@ -5028,9 +5074,9 @@ static int airoha_xpon_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 	if (airoha_xpon_is_gpon(priv)) {
+-		ret = devm_device_add_group(dev, &gpon_bip_group);
++		ret = devm_device_add_group(dev, &gpon_group);
+ 		if (ret)
+-			dev_warn(dev, "failed to add the BIP sysfs group: %d\n",
++			dev_warn(dev, "failed to add the GPON sysfs group: %d\n",
+ 				 ret);
+ 	}
+ 	if (airoha_xpon_is_gpon(priv))

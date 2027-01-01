@@ -1,0 +1,90 @@
+From: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+Subject: [PATCH] net: airoha: xpon: locking between the GPON driver and the network core
+
+airoha_qdma_start() and airoha_qdma_stop() count the users of a QDMA in a plain
+integer. ndo_open and ndo_stop call them with RTNL held, the GPON driver did
+not: opening the WAN interface while the module is loaded or removed could
+lose a count, and the DMA was then stopped under a user or never. Found with
+lockdep, which also complains about the unprotected dev->qdma.
+
+Both functions are only called from the probe and remove path of the GPON
+driver, without RTNL.
+
+The egress meters are programmed through one register window. The GPON driver
+does it when a T-CONT is set up, tc when an HTB class is offloaded, with no
+lock in common. Give the window one.
+
+Signed-off-by: Trương Phạm Gia Nguyên <231934554+gianguyen14@users.noreply.github.com>
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3396,6 +3396,8 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* the QDMA user count is shared with ndo_open and ndo_stop */
++	rtnl_lock();
+ 	mutex_lock(&dev->xpon_lock);
+ 	if (dev->xpon_control_started)
+ 		goto out;
+@@ -3417,6 +3419,7 @@
+ 	WRITE_ONCE(dev->xpon_control_started, true);
+ out:
+ 	mutex_unlock(&dev->xpon_lock);
++	rtnl_unlock();
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_xpon_control_start);
+@@ -3429,6 +3432,7 @@
+ 	if (airoha_eth_validate_xpon_gdm2(netdev, &dev))
+ 		return;
+ 
++	rtnl_lock();
+ 	mutex_lock(&dev->xpon_lock);
+ 	if (!dev->xpon_control_started)
+ 		goto out;
+@@ -3445,6 +3449,7 @@
+ 	airoha_qdma_stop(qdma);
+ out:
+ 	mutex_unlock(&dev->xpon_lock);
++	rtnl_unlock();
+ }
+ EXPORT_SYMBOL_GPL(airoha_eth_xpon_control_stop);
+ 
+@@ -5093,6 +5098,11 @@
+ 					 tick_sel, TRTCM_TICK_SEL);
+ }
+ 
++/* The meter tables are reached through one window. tc uses it with RTNL held, the
++ * GPON driver from its own work.
++ */
++static DEFINE_MUTEX(airoha_qdma_trtcm_lock);
++
+ static int airoha_qdma_get_trtcm_param(struct airoha_qdma *qdma, int channel,
+ 				       u32 addr, enum trtcm_param_type param,
+ 				       enum trtcm_mode_type mode,
+@@ -5214,10 +5224,15 @@
+ 					   int channel, bool enable)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+ 	u32 rate = enable ? EN7523_GPON_DBA_RATE_KBPS : 0;
++	struct airoha_qdma *qdma;
+ 	int mode, err;
+ 
++	/* no RTNL here, but only GDM3 and GDM4 ever change their QDMA */
++	qdma = rcu_dereference_protected(dev->qdma,
++					 dev->port->id == AIROHA_GDM2_IDX);
++	guard(mutex)(&airoha_qdma_trtcm_lock);
++
+ 	for (mode = TRTCM_COMMIT_MODE; mode <= TRTCM_PEAK_MODE; mode++) {
+ 		u32 bucket_size = mode == TRTCM_COMMIT_MODE ?
+ 				  EN7523_GPON_DBA_CBS_BYTES :
+@@ -5263,6 +5278,7 @@
+ 	int i, err;
+ 
+ 	qdma = airoha_qdma_deref(dev);
++	guard(mutex)(&airoha_qdma_trtcm_lock);
+ 	for (i = 0; i <= TRTCM_PEAK_MODE; i++) {
+ 		err = airoha_qdma_set_trtcm_config(qdma, channel,
+ 						   REG_EGRESS_TRTCM_CFG, i,

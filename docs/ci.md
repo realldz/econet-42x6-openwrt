@@ -10,6 +10,7 @@ itself.
 |---|---|---|
 | [`lint.yml`](../.github/workflows/lint.yml) | every push, every pull request, manual | ~25 s |
 | [`kernel-patches.yml`](../.github/workflows/kernel-patches.yml) | every push, every pull request, manual | ~3 min |
+| [`gpon.yml`](../.github/workflows/gpon.yml) | push to `research/**`, pull requests that touch the PON part, manual | about 30 min; except for pull requests also a complete RAM image, 2-3 h |
 | [`build.yml`](../.github/workflows/build.yml) | `workflow_call` from `release.yml`, or manual: one variant, one kind of image | 2-2.5 h |
 | [`release.yml`](../.github/workflows/release.yml) | a `v*` tag, or manual with the inputs below | resolve 5 s, then two builds in parallel, then release + `gh-pages` |
 
@@ -196,8 +197,9 @@ catches it locally:
    and it cost three runs, because the reason was in `logs/` rather than the
    terminal (see the next section) and because the local gate covers
    `openwrt/patches/`, which is applied to upstream files, and not the kernel
-   series. Those nine patches now live in `openwrt/pon/patches-6.18/` -- which
-   holds sixteen in all, see trap 11 -- and need `--with-pon`.
+   series. Those nine patches now live in `openwrt/pon/patches-6.18/` and need
+   `--with-pon`, see trap 11. (The sources they patch are in `openwrt/pon/files/`
+   by now.)
 
 10. An M2 build asked the kernel to build the xPON and optical modules. The package
     list was right -- `packages-m2.append` seeds fifteen packages and no `kmod-xpon`
