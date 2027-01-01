@@ -50,8 +50,22 @@ different, and the GW040-NS does not lock with the values this one is expected t
 * **`gpon-test`**, one round of hardware tests in stages.
 * **uhttpd and ten other packages** with their security fixes.
 
+## New in preview 6
+
+* **An optical chip that resets by itself is programmed again.** It was set up once, at the start. If it
+  lost its settings later and went on answering, the receiver was deaf until the next boot, and the log
+  said the APD voltage was fine. The driver now looks once a second. Simulated only: whether a board
+  ever does this is not known.
+* **`gpon-test nolight`** starts by itself when there is no light, sets the chip up again and looks
+  whether the light comes back. It tells a fault of the driver from one of the fibre.
+* **The report shows the receive side as the chip has it**: APD registers, over-voltage latch, and the
+  reference of the power measurement.
+* The changes of preview 5: a safer `gpon-test register`, one more look at the receiver before `0x0408`.
+
 ## Known issues
 
+* The tester of preview 4 saw three runs in one boot without light, and good ones in other boots. The
+  cause is open: the fibre, or the chip.
 * O5, OMCI and traffic have never been seen on this board.
 * The register `0x1faf0408` may hang it. `gpon-test register` finds out with the laser off.
 * The burst position and the light level are unknown. No model covers them.

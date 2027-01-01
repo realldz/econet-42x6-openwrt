@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Source | the commit tagged for the prerelease. The kernel and package sources were taken from a tree that differs from it only in `docs/`, `tools/` and `.github/` |
+| Source | commit `ff954619cc6a`; the commits after it only change documents |
 | Based on | `7f6aa015e1ead05f0f6d36f7b2a2bada3c3fae68` of realldz/econet-42x6-openwrt |
 | OpenWrt | `9b95be917b2804cf877ca05c078175b37a3a95bf` (r36779-9b95be917b) |
 | Linux | 6.18.54 |
@@ -16,18 +16,19 @@
 |---|---|
 | `config` | `925d6bc17b494cc6e4e066abd75e2091147da2f7bfb9df5a3b58d60e91db53aa` |
 | `kernel.config` | `e892856ee01d18a2009064047bc9fb78eeb3cb3e77d2643102f483af1f52c1f4` |
-| `openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin` | `1412293a08f8d565e715d741ae75434bbe569dca92eadf10048ff69c3766e7b9` |
-| `openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin` | `c2fe54989a599651f16b3137dfffb8d4eb8298c1ccbc94c0c6c6b6e8380df764` |
+| `openwrt-airoha-en7523-econet_vgp-42x6v1-initramfs-kernel.bin` | `694e963b1b64ec2fe36f492c9f6c104b2d3d68fac42522a9509deb074ce70e66` |
+| `openwrt-airoha-en7523-econet_vgp-42x6v1-squashfs-sysupgrade.bin` | `38778cf95be56308e7e4bff11f75ffe3208bed5906f8ea494e761b57d3717d2d` |
 | `openwrt-airoha-en7523-econet_vgp-42x6v1.manifest` | `c9fd75599223f76c2ced39120e9d4ce65a0a3b1f3b928310f96871a486d98e71` |
 | `config.diffconfig` | `c849d0bf304848f2ac209d395f1273e0094b83cc9124caffaecddebfeffa83ba` |
 
 `sources.sha256` in the prerelease lists every patch and file of the kernel target as it was built
-(337 files, sum of the list `0b60fcb5143769740d67efbaa0a06918be889aee824e2d887f6f8bfae9a4095f`).
+(339 files, sum of the list `bf8fcf9dc128437e31a032eed2206bb097fa697d40d775c7802a481e99a6a77a`).
 
 ## The sysupgrade image
 
-EXPERIMENTAL. Writing, upgrade from preview 3, downgrade and power cuts are MODEL-TESTED. One owner runs
-preview 3 from flash and tested the way back to the vendor firmware. This image ran on no board. See
+EXPERIMENTAL. Writing, upgrade from preview 5, downgrade and power cuts are MODEL-TESTED. One owner runs
+preview 4 from flash and tested the way back to the vendor firmware with preview 3. This image ran on no
+board. See
 `docs/sysupgrade.md`, section 6a.
 
 ## Not published
